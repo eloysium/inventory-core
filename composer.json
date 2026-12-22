@@ -1,0 +1,53 @@
+{
+    "name": "eloysium/inventory-core",
+    "description": "Headless inventory engine for Laravel: an auditable double-entry stock ledger with multi-location stock, lots & serials, FIFO/average costing, and reservations.",
+    "type": "library",
+    "license": "proprietary",
+    "keywords": ["laravel", "inventory", "inventory-management", "stock-management", "warehouse", "headless"],
+    "require": {
+        "php": "^8.3",
+        "brick/math": ">=0.14 <2.0",
+        "illuminate/console": "^12.0 || ^13.0",
+        "illuminate/contracts": "^12.0 || ^13.0",
+        "illuminate/database": "^12.0 || ^13.0",
+        "illuminate/events": "^12.0 || ^13.0",
+        "illuminate/support": "^12.0 || ^13.0",
+        "illuminate/validation": "^12.0 || ^13.0"
+    },
+    "require-dev": {
+        "larastan/larastan": "^3.0",
+        "orchestra/testbench": "^10.0 || ^11.0",
+        "pestphp/pest": "^4.0 || ^5.0",
+        "pestphp/pest-plugin-laravel": "^4.0 || ^5.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "Eloysium\\Inventory\\": "src/",
+            "Eloysium\\Inventory\\Database\\Seeders\\": "database/seeders/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Eloysium\\Inventory\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "pest",
+        "analyse": "phpstan analyse --memory-limit=1G"
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "Eloysium\\Inventory\\InventoryServiceProvider"
+            ]
+        }
+    },
+    "config": {
+        "sort-packages": true,
+        "allow-plugins": {
+            "pestphp/pest-plugin": true
+        }
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}

@@ -1,0 +1,12 @@
+/vendor/
+/.omc/
+.omc/
+/build/
+/coverage/
+.phpunit.cache/
+.phpunit.result.cache
+composer.lock
+.env
+.DS_Store
+/.idea/
+/.vscode/

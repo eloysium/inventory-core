@@ -1,0 +1,14 @@
+includes:
+    - vendor/larastan/larastan/extension.neon
+
+parameters:
+    level: 8
+    paths:
+        - src
+        - config
+        - database
+    tmpDir: build/phpstan
+    ignoreErrors:
+        # The package's own config file is merged into the app config, so env() is correct here.
+        - identifier: larastan.noEnvCallsOutsideOfConfig
+          path: config/inventory.php

@@ -1,0 +1,87 @@
+# eloysium/inventory-core
+
+Headless inventory engine for Laravel: an auditable double-entry stock ledger with multi-location stock, lots & serials, FIFO/average costing, and reservations.
+
+The package holds the inventory **domain only**: no UI. Starter apps build on it:
+
+- `inventory-filament`: Filament admin
+- `inventory-inertia-vuejs`: Inertia + Vue
+
+The full design is in [docs/SPEC.md](docs/SPEC.md).
+
+## Status
+
+| Milestone | Scope | State |
+|---|---|---|
+| M1 Foundation | Catalog, units, locations, custom fields, model overrides | Done |
+| M2 Ledger | Stock movements, levels, costing, adjustments | Next |
+| M3 Documents | Transfers, stock counts, opening stock | Planned |
+| M4 Tracking | Lots, serials, FIFO/standard costing | Planned |
+| M5 Reservations + API | Reservations, queries, HTTP API | Planned |
+
+## Requirements
+
+- PHP 8.3+
+- Laravel 12 or 13
+- MySQL 8+, PostgreSQL 14+ (SQLite for tests)
+
+## Installation
+
+During development, starters load the package from a sibling folder:
+
+```json
+"repositories": [
+    { "type": "path", "url": "../inventory-core", "options": { "symlink": true } }
+],
+"require": { "eloysium/inventory-core": "@dev" }
+```
+
+Then:
+
+```bash
+php artisan inventory:install --currency=PHP
+```
+
+This publishes `config/inventory.php`, runs migrations, seeds the system locations and units, and writes `INVENTORY_CURRENCY` to `.env`.
+
+## Usage
+
+Every change goes through an Action, resolved from the container:
+
+```php
+use Eloysium\Inventory\Actions\Catalog\CreateLocation;
+use Eloysium\Inventory\Actions\Catalog\CreateProduct;
+use Eloysium\Inventory\Data\LocationData;
+use Eloysium\Inventory\Data\ProductData;
+use Eloysium\Inventory\Data\ProductUnitData;
+use Eloysium\Inventory\Enums\LocationType;
+
+$product = app(CreateProduct::class)(new ProductData(
+    name: 'Ballpen',
+    baseUnit: 'pcs',
+    units: [new ProductUnitData('box', '12')],
+));
+
+$product->defaultVariant->sku; // e.g. "SKU-00001"
+
+$warehouse = app(CreateLocation::class)(new LocationData('WH1', 'Main warehouse', LocationType::Warehouse));
+```
+
+Actions don't authorize. Check permissions in your controller or Filament resource; the ability names are in `Eloysium\Inventory\Enums\Ability`.
+
+## Customizing
+
+- **Config:** `config/inventory.php` (features, table prefix, numbering, unit factors).
+- **Models:** point `inventory.models.*` at your own subclasses.
+- **Contracts:** bind your own `SkuGenerator`, `NumberGenerator` or `CurrentUserResolver`.
+- **Custom fields:** add rows to `inv_custom_field_definitions`; values are validated on save. `CustomFields::rulesFor('product')` gives UIs the validation rules.
+
+## Development
+
+```bash
+composer install
+composer test      # Pest (SQLite in memory)
+composer analyse   # Larastan level 8
+```
+
+To run the suite on MySQL or Postgres, set `DB_CONNECTION=mysql` (or `pgsql`) and the usual `DB_*` variables.
