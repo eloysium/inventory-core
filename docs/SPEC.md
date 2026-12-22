@@ -303,7 +303,7 @@ States: `draft → in_transit → received → reversed`, `in_transit → discre
 
 #### `stock_counts` + `stock_count_lines` (milestone M3)
 A stocktake or cycle count. States: `draft → counting → review → posted`.
-- Each line records `counted_quantity` and `counted_at`. At **posting**, the difference is computed as `counted − (on_hand as of counted_at)`, where that past on-hand is derived from the ledger by summing movements with `created_at ≤ counted_at`. Movements that happen during the count therefore don't distort the result.
+- Each line records `counted_quantity` and `counted_at`. At **posting**, the difference is computed as `counted − (on_hand as of counted_at)`, where that past on-hand is derived from the ledger by summing movements up to the line's `as_of_movement_id` (the newest movement id when it was recorded; an id rather than a timestamp, because `created_at` has one-second resolution). Movements that happen during the count therefore don't distort the result. (Ids are allocated at insert, not commit: a posting in flight within milliseconds of a count being recorded can fall on either side of the mark.)
 - `expected_quantity` is shown during review for information only.
 - Optional `freeze_location` blocks movements at the counted locations while the count is `counting` (enforced by a built-in `MovementGuard`).
 - Posting creates `count`-type movements for the differences only, using the same adjustment locations.
@@ -381,7 +381,7 @@ Modules can register new types through `MovementTypeRegistry::register('producti
 8. Over the whole ledger, Σ(in) − Σ(out) per (variant, projected location, lot) equals `stock_levels.on_hand`. Projected locations are those with `internal` or `transit` usage. This is checked by `inventory:check-integrity`.
 
 ### 5.4 Reversals
-`ReverseMovementBatch(batchId, reason)` creates a new batch with `reverses_batch_id` set, holding mirrored `reversal` movements with `reverses_id` set. Each reversal line takes **the original line's `total_cost`**, not the current cost. Unique indexes on both columns guarantee one reversal per batch and per line. Reversal goes through the same invariants: reversing a receipt whose stock was already issued fails with `InsufficientStock`, unless negative stock is allowed. Reversing a document's batches sets the document's status to `reversed` (see each document's state machine for order). The original rows are never touched.
+`ReverseMovementBatch(batchId, reason)` creates a new batch with `reverses_batch_id` set, holding mirrored `reversal` movements with `reverses_id` set. Each reversal line takes **the original line's `total_cost`**, not the current cost. Unique indexes on both columns guarantee one reversal per batch and per line. Reversal goes through the same invariants: reversing a receipt whose stock was already issued fails with `InsufficientStock`, unless negative stock is allowed. Reversing a document's batches sets the document's status to `reversed` (see each document's state machine for order). When the batch came from a document (`StockDocument`), `ReverseMovementBatch` locks the document first and calls `assertReversible()`, so a document can refuse single-batch reversal (transfers do). The original rows are never touched.
 
 ### 5.5 Backdating
 `occurred_at` defaults to now. With `stock.allow_backdating` enabled, it can be set to an earlier date, but never before `stock.lock_date` (a closing date for inventory periods). Balances stay correct because they are order-independent sums. Costing does not recompute retroactively in v1, so the docs must state that backdating affects quantities but not historical costs.
@@ -447,8 +447,8 @@ Each Action is invokable, resolved from the container, and takes a readonly DTO.
 | `ImportOpeningStock` | Takes an iterable of rows (the starter handles file parsing). Fails all-or-nothing, with errors reported per row. |
 | **Documents** | |
 | `CreateAdjustment`, `PostAdjustment`, `CancelAdjustment` | |
-| `CreateTransfer`, `ShipTransfer`, `ReceiveTransfer`, `ResolveTransferDiscrepancy`, `CancelTransfer` | |
-| `StartStockCount`, `RecordCount`, `PostStockCount` | M3 |
+| `CreateTransfer`, `ShipTransfer`, `ReceiveTransfer`, `ResolveTransferDiscrepancy`, `CancelTransfer`, `ReverseTransfer` | A transfer's legs are reversed together by `ReverseTransfer` (or `CancelTransfer` while in transit), never one batch at a time. |
+| `CreateStockCount`, `StartStockCount`, `RecordCount`, `CompleteStockCount`, `PostStockCount`, `CancelStockCount` | M3. `PostStockCount(zeroUncounted: true)` treats uncounted lines as zero. |
 | **Reservations** | `ReserveStock`, `ReleaseReservation`, `FulfillReservation` |
 | **Utility** | `ConvertQuantity` (unit → base unit and back) |
 
@@ -580,7 +580,7 @@ return [
 | `CostingMethod` | `WeightedAverageCosting` | §6 |
 | `SkuGenerator` | `PatternSkuGenerator` (`{CATEGORY}-{SEQ}`) | Generates a SKU when none is given. |
 | `NumberGenerator` | `SequenceNumberGenerator` | Document numbers. |
-| `MovementGuard` (tagged, many) | none | Called before posting; throws to veto. Used for project-specific business rules. |
+| `MovementGuard` (tagged `MovementGuard::TAG`, many) | `StockCountFreezeGuard` | Called inside the posting transaction after line validation, before any write; throws to veto. Used for project-specific business rules. |
 | `CurrentUserResolver` | `auth()->id()` | Fills `created_by` (useful for queue jobs and imports). |
 | `LocationStockPolicy` | Uses the `is_stockable` flag | Decides whether a location accepts stock. |
 
