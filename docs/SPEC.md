@@ -1,0 +1,653 @@
+# inventory-core — Specification
+
+Status: **Draft v0.3** (reviewed, decisions resolved) · 2026-12-22
+
+`inventory-core` is a UI-agnostic Laravel package. It holds the inventory domain: catalog, locations, stock ledger, costing, reservations and the Actions that change stock. Two starter apps sit on top of it, each in its own repo:
+
+- `inventory-filament`: Filament admin UI
+- `inventory-inertia-vue`: Inertia + Vue UI
+
+Each client project installs one starter (one install per client, single-tenant).
+
+---
+
+## 1. Goals and non-goals
+
+### Goals
+1. One correct, auditable stock engine that retail, warehouse and asset projects can all share.
+2. No dependency on any UI. A starter can build any interface on top of the core's Actions, events and API resources.
+3. Customization without forking: config, swappable contracts, model overrides, custom fields and events.
+4. Safe under concurrent use: no lost updates, no negative stock unless a project allows it, and idempotent writes.
+
+### Non-goals (for this package)
+- UI of any kind: no Blade views, Filament resources or Vue components.
+- Accounting/GL, POS, e-commerce sync, multi-currency costing.
+- Multi-tenancy. There is one install per client.
+- Purchasing, sales and asset assignment documents. These are separate module specs, built on the hooks in §11.
+
+---
+
+## 2. Design principles
+
+| # | Principle | Consequence |
+|---|---|---|
+| P1 | **The ledger is the source of truth** | Stock changes only by appending `stock_movements`. Rows are never updated or deleted, and mistakes are corrected with reversals. |
+| P2 | **Double-entry movements** | Every movement moves a quantity *from* one location *to* another. Suppliers, customers, adjustments and transit are virtual locations, so on-hand stock at any location is "in minus out". |
+| P3 | **Actions are the only write path** | UI, API, imports and modules all call the same Action classes. Nothing writes to `stock_movements` or `stock_levels` directly. |
+| P4 | **Cached balances, rebuildable** | `stock_levels` is a projection of the ledger, updated in the same transaction as each movement. It can always be rebuilt from the ledger. |
+| P5 | **Quantities in base units, exact decimals** | Stored as `DECIMAL(20,6)` in the product's base unit. Arithmetic uses `brick/math`, never floats. |
+| P6 | **Small dependency surface** | Requires only `illuminate/*` and `brick/math`. Everything else (permissions, activity log, settings) is the starter's choice. |
+
+---
+
+## 3. Package identity and requirements
+
+| Item | Value |
+|---|---|
+| Composer name | `eloysium/inventory-core` |
+| Root namespace | `Eloysium\Inventory` |
+| PHP | `^8.3` |
+| Laravel | The latest two majors (`^12.0 \|\| ^13.0` at time of writing; confirm at scaffold time) |
+| Databases | MySQL 8+, PostgreSQL 14+, SQLite (tests only) |
+| Runtime deps | `illuminate/support`, `illuminate/database`, `illuminate/events`, `brick/math` |
+| Dev deps | `orchestra/testbench`, `pestphp/pest`, `pestphp/pest-plugin-arch`, `larastan/larastan` |
+
+---
+
+## 4. Domain model
+
+### 4.1 Entity overview
+
+```
+Category ──< Product ──< Variant (the stockable item, "SKU")
+                │            │
+                │            ├──< ProductUnit (UoM conversions)
+                │            ├──< Lot           (if batch-tracked)
+                │            ├──< StockUnit     (if serial-tracked)
+                │            └──< ReorderRule (per location)
+                │
+Location (tree: warehouse › zone › bin, plus virtual locations)
+                │
+StockMovement (ledger) ──> StockLevel (projection per variant × location × lot)
+                │
+                └── source (morph: Adjustment, Transfer, StockCount, PurchaseReceipt*, Shipment* …)
+
+StockReservation (soft holds against available stock)
+CostLayer        (FIFO layers, when the FIFO costing method is active)
+CustomFieldDefinition (per entity type)
+```
+\* defined by modules, not by core.
+
+### 4.2 Tracking types
+
+Each product sets `tracking_type`, and its variants inherit it:
+
+| Type | Use case | Movement rules |
+|---|---|---|
+| `quantity` | Retail, consumables | Any positive quantity. No lot or serial. |
+| `batch` | Food, pharma, chemicals | Every movement needs a `lot_id`. A lot may carry an `expires_at`. |
+| `serial` | Assets, electronics | Every movement moves exactly 1 base unit and needs a `stock_unit_id`. A unit's location and status follow its movements. |
+
+`batch` and `serial` must be enabled in config (`features.lots`, `features.serials`). A product's tracking type **cannot change once it has movements**.
+
+### 4.3 Tables
+
+Conventions:
+- Every table name gets `config('inventory.table_prefix')` (default `inv_`, so tables never clash with an app's own `products` or `categories`).
+- Primary keys are `bigIncrements`. Entities shown to users or the API also get a `ulid` column (unique).
+- `timestamps()` on all mutable tables. Soft deletes on catalog entities only.
+- Each catalog entity has a `custom_fields` JSON column (§9.4).
+
+#### `categories`
+| Column | Type | Notes |
+|---|---|---|
+| id, ulid | | |
+| parent_id | fk nullable → categories | Tree. Max depth set in config (default 5). |
+| name | string | |
+| slug | string unique | |
+| sort_order | int default 0 | |
+| custom_fields | json nullable | |
+
+#### `units_of_measure`
+| Column | Type | Notes |
+|---|---|---|
+| id | | |
+| code | string unique | `pcs`, `kg`, `box`, `l` |
+| name | string | |
+| dimension | enum `count, mass, volume, length, area, time` | Conversions are only allowed within one dimension. |
+| precision | tinyint | Decimal places allowed (`pcs` = 0, `kg` = 3). |
+
+#### `products`
+| Column | Type | Notes |
+|---|---|---|
+| id, ulid | | |
+| category_id | fk nullable | |
+| name | string | |
+| description | text nullable | |
+| type | enum `stockable, consumable, service` | Only `stockable` products ever touch the ledger. `consumable` and `service` products exist in the catalog (for documents in modules) but are rejected by every stock Action. |
+| default_variant_id | fk nullable → variants | The default variant. Kept as a column because a portable "exactly one default" index isn't possible on MySQL. Set by `CreateProduct`. |
+| tracking_type | enum `quantity, batch, serial` | §4.2 |
+| base_unit_id | fk → units_of_measure | Every quantity is stored in this unit. |
+| is_active | bool | |
+| custom_fields | json nullable | |
+| deleted_at | | |
+
+#### `variants`
+Every product has **at least one** variant. A simple product has one default variant. Stock always references a variant.
+
+| Column | Type | Notes |
+|---|---|---|
+| id, ulid | | |
+| product_id | fk | |
+| sku | string unique | Generated by `SkuGenerator` if left empty. |
+| barcode | string nullable, indexed | Not unique (supplier barcodes can collide); a lookup returns a list. |
+| name | string nullable | e.g. "Blue / M"; falls back to the product name. |
+| options | json nullable | `{"color":"Blue","size":"M"}` |
+| is_active | bool | |
+| standard_cost | decimal(20,6) nullable | Used by the `standard` costing method. |
+| average_cost | decimal(20,6) default 0 | Maintained by `weighted_average` with `costing.scope = global`. With location scope the average lives on `stock_levels.average_cost`. |
+| weight, length, width, height | decimal nullable | |
+| custom_fields | json nullable | |
+| deleted_at | | |
+
+#### `product_units`: alternative units per product
+| Column | Type | Notes |
+|---|---|---|
+| product_id | fk | |
+| unit_id | fk → units_of_measure | |
+| factor | decimal(20,6) | Number of base units in 1 of this unit (box = 12 pcs). |
+| is_purchase_default, is_sales_default | bool | |
+| unique | (product_id, unit_id) | |
+
+Cross-dimension units (1 box = 12 pcs) are declared per product here. Same-dimension conversions (g ↔ kg) come from a fixed table in config.
+
+#### `locations`
+A single tree holds both physical and virtual locations.
+
+| Column | Type | Notes |
+|---|---|---|
+| id, ulid | | |
+| parent_id | fk nullable | |
+| type | enum `warehouse, zone, bin, virtual` | |
+| usage | enum `internal, supplier, customer, adjustment, transit, production, scrap` | `internal` = physical stock that counts as on hand. |
+| code | string | Unique among siblings. |
+| full_code | string unique | Materialized path, e.g. `WH1/A/01-03`. |
+| name | string | |
+| is_stockable | bool | Whether stock can sit directly here. Default true for bins and warehouses without children. |
+| is_active | bool | |
+| custom_fields | json nullable | |
+
+The installer seeds these **system virtual locations** (no parent): `Suppliers`, `Customers`, `Inventory Adjustment`, `Scrap`, `Transit`. They are looked up by `usage`, never by id.
+
+#### `lots`: when `features.lots` is enabled
+| Column | Type | Notes |
+|---|---|---|
+| id, ulid | | |
+| variant_id | fk | |
+| code | string | Unique per variant. |
+| manufactured_at, expires_at | date nullable | |
+| custom_fields | json nullable | |
+
+#### `stock_units`: when `features.serials` is enabled
+| Column | Type | Notes |
+|---|---|---|
+| id, ulid | | |
+| variant_id | fk | |
+| serial_number | string | Unique per variant. |
+| lot_id | fk nullable | |
+| location_id | fk nullable | Current location, kept in sync by the ledger. |
+| status | enum `in_stock, reserved, issued, in_transit, scrapped` | Kept in sync by the ledger and reservations. |
+| unit_cost | decimal(20,6) nullable | Actual cost of this unit. |
+| custom_fields | json nullable | Assets module data such as warranty and purchase date. |
+
+#### `stock_movement_batches`: one row per posting
+| Column | Type | Notes |
+|---|---|---|
+| id | bigIncrements | |
+| ulid | ulid unique | |
+| idempotency_key | string nullable, unique | Nullable unique works on MySQL and Postgres. |
+| payload_hash | char(64) nullable | sha256 of the normalized request. Reusing a key with a **different** hash throws `IdempotencyKeyConflict`. |
+| type | string | Movement type of the batch. |
+| source_type, source_id | morph nullable | |
+| reverses_batch_id | fk nullable unique → stock_movement_batches | The unique index ensures a batch can be reversed only once. |
+| created_by | unsignedBigInteger nullable | |
+| created_at | timestamp | |
+
+#### `stock_movements`: the ledger (append-only)
+| Column | Type | Notes |
+|---|---|---|
+| id | bigIncrements | |
+| ulid | ulid unique | |
+| batch_id | fk → stock_movement_batches, indexed | Groups the movements one Action created (e.g. a transfer posting = N lines). |
+| type | string (enum `MovementType`) | `receipt, issue, transfer, adjustment, count, scrap, reversal, opening`, plus types that modules register. |
+| variant_id | fk | |
+| from_location_id | fk → locations | |
+| to_location_id | fk → locations | Must differ from `from_location_id`. |
+| quantity | decimal(20,6) | Always **> 0**, in base units. |
+| lot_id | fk nullable | |
+| stock_unit_id | fk nullable | |
+| total_cost | decimal(24,6) | **Authoritative** cost of the line, set by `CostingMethod`. Valuation sums this column. |
+| unit_cost | decimal(20,6) | `total_cost / quantity`, derived and stored for display only. |
+| source_type, source_id | morph nullable | The document line that caused the movement. |
+| reverses_id | fk nullable **unique** → stock_movements | Set on reversal rows; unique, so a line is reversed only once. |
+| reason | string nullable | Reason code (§9.5). |
+| notes | text nullable | |
+| meta | json nullable | |
+| occurred_at | datetime | Business time (can be backdated per config). |
+| created_by | unsignedBigInteger nullable | User id; no FK, so core doesn't assume a users table. |
+| created_at | timestamp | **No `updated_at`.** |
+
+Indexes: `(variant_id, occurred_at)`, `(from_location_id)`, `(to_location_id)`, `(source_type, source_id)`, `(lot_id)`, `(stock_unit_id)`.
+
+The `StockMovement` model throws on `update()`/`delete()`. The integrity check (§10) detects **drift between the ledger and the projection**. It does not detect direct SQL edits to the ledger itself; preventing those is a database-permissions concern (optionally a DB trigger, out of scope for v1).
+
+#### `stock_levels`: projection
+| Column | Type | Notes |
+|---|---|---|
+| id | | |
+| variant_id | fk | |
+| location_id | fk | Projected locations: usage `internal` **and `transit`**. Supplier, customer, adjustment, scrap and production locations are not projected. |
+| lot_id | fk nullable | Plain FK with `RESTRICT` (lots with stock can't be deleted). |
+| lot_key | unsignedBigInteger, default 0 | Set by the application to `lot_id ?? 0`, not a generated column. This avoids MySQL's limits on FKs under stored generated columns. |
+| on_hand | decimal(20,6) | Sum of movements in, minus movements out. |
+| reserved | decimal(20,6) default 0 | Sum of active reservations. |
+| average_cost | decimal(20,6) nullable | Only used by `weighted_average` with `costing.scope = location`. |
+| unique | (variant_id, location_id, lot_key) | |
+
+`available = on_hand − reserved` is computed, not stored. Transit rows count toward total stock and valuation, but never toward `available`. Totals at warehouse level are aggregated by querying descendants through `full_code LIKE 'WH1/%'`.
+
+#### `stock_reservations`
+| Column | Type | Notes |
+|---|---|---|
+| id, ulid | | |
+| variant_id, location_id, lot_id?, stock_unit_id? | | `location_id` must be a stockable internal location. `lot_id` is **required** for batch products, and `stock_unit_id` for serial products. |
+| quantity | decimal(20,6) | |
+| reservable_type, reservable_id | morph | e.g. a sales order line (module). |
+| status | enum `active, fulfilled, released, expired` | |
+| expires_at | datetime nullable | Swept by a scheduled command. |
+
+#### `cost_layers`: only with the FIFO costing method
+| Column | Type | Notes |
+|---|---|---|
+| id | | |
+| variant_id, location_id?, lot_id? | | Layer scope is set by `costing.scope` (`global` or `location`). |
+| receipt_movement_id | fk → stock_movements | |
+| quantity_received, quantity_remaining | decimal(20,6) | `quantity_remaining` can go **negative** on the special negative layer (see §6). |
+| unit_cost | decimal(20,6) | |
+| is_negative | bool default false | Marks the negative layer: at most one per scope, settled by the next receipt. |
+| received_at | datetime | |
+
+#### `reorder_rules`
+| Column | Type | Notes |
+|---|---|---|
+| variant_id, location_id | fk | Unique pair. The location is usually a warehouse, and its descendants are aggregated. |
+| min_quantity | decimal | When `available ≤ min`, `StockBelowReorderPoint` fires. |
+| max_quantity | decimal nullable | Suggested reorder quantity = max − available. |
+
+#### `stock_adjustments` + `stock_adjustment_lines`
+A document holding one or more corrections. It moves through `draft → posted → reversed`, or `draft → cancelled`.
+- Header: `ulid, number, location_id, reason, notes, status, posted_at, posted_by, custom_fields`
+- Line: `variant_id, lot_id?, stock_unit_id?, quantity_delta (signed), unit_cost?`
+- Posting creates movements between the location and the virtual `Inventory Adjustment` location.
+
+#### `stock_transfers` + `stock_transfer_lines`
+States: `draft → in_transit → received → reversed`, `in_transit → discrepancy → received`, or `draft → cancelled`.
+- Header: `ulid, number, from_location_id, to_location_id, status, ship_batch_id, receive_batch_id, shipped_at, received_at, notes, custom_fields`
+- Line: `variant_id, lot_id?, stock_unit_id?, quantity, quantity_received, quantity_resolved`
+- `config('inventory.transfers.two_step')`:
+  - **true**: *ship* moves stock from the source to `Transit`, and *receive* moves it from `Transit` to the destination. Transit is projected, so stock in transit stays visible and valued. A short receipt sets the status to `discrepancy`. `ResolveTransferDiscrepancy` then moves the remainder either back to the source ("return") or to `Inventory Adjustment` ("loss", with a reason), after which the status becomes `received`.
+  - **false**: posting moves stock directly from source to destination (a single batch).
+- **Reversal:** a `received` transfer is reversed by reversing the receive and resolve batches first, then the ship batch. An `in_transit` transfer is cancelled by reversing the ship batch.
+
+#### `stock_counts` + `stock_count_lines` (milestone M3)
+A stocktake or cycle count. States: `draft → counting → review → posted`.
+- Each line records `counted_quantity` and `counted_at`. At **posting**, the difference is computed as `counted − (on_hand as of counted_at)`, where that past on-hand is derived from the ledger by summing movements with `created_at ≤ counted_at`. Movements that happen during the count therefore don't distort the result.
+- `expected_quantity` is shown during review for information only.
+- Optional `freeze_location` blocks movements at the counted locations while the count is `counting` (enforced by a built-in `MovementGuard`).
+- Posting creates `count`-type movements for the differences only, using the same adjustment locations.
+
+#### `custom_field_definitions`
+| Column | Type | Notes |
+|---|---|---|
+| entity | string | Morph alias: `product`, `variant`, `location`, `lot`, `stock_unit`, `category`, or a module entity. |
+| key | string | Unique per entity. |
+| label | string | |
+| type | enum `text, textarea, number, decimal, boolean, date, select, multiselect, url, email` | |
+| options | json nullable | For select types. |
+| rules | json nullable | Laravel validation rules. |
+| is_required, is_filterable, is_visible_in_list | bool | Hints for the UI. |
+| sort_order | int | |
+
+#### Document numbering: `sequences`
+| Column | Notes |
+|---|---|
+| key (unique), prefix, next_value, padding | e.g. `adjustment` → `ADJ-000123`. Incremented under a row lock. Format can be overridden with the `NumberGenerator` contract. |
+
+---
+
+## 5. Stock engine
+
+### 5.1 `StockLedger` service (internal)
+Every Action ends in one call:
+
+```php
+StockLedger::post(MovementBatch $batch): PostedBatch
+```
+
+Inside **one database transaction**, it:
+1. Inserts the `stock_movement_batches` row. If the idempotency key's unique index is violated, it rolls back, loads the existing batch and returns it when `payload_hash` matches, or throws `IdempotencyKeyConflict` when it doesn't. This handles concurrent duplicates without a race.
+2. Validates each line against the invariants (§5.3).
+3. Acquires row locks (`SELECT … FOR UPDATE`) in this **fixed global order** to avoid deadlocks and lost updates:
+   1. `variants` rows, ascending `id`. This protects `average_cost` and the variant's cross-location totals used by costing.
+   2. `stock_levels` rows, ascending `(variant_id, location_id, lot_key)`. Missing rows are upserted first, then locked.
+   3. `cost_layers` (FIFO only), ascending `(received_at, id)` within each scope.
+   4. `stock_units` (serial only), ascending `id`.
+   5. `stock_reservations` being netted or fulfilled, ascending `id`.
+
+   Any code that locks these tables (reservations, counts, modules) must follow the same order.
+4. Calls `CostingMethod` to compute `total_cost` for each line (§6).
+5. Inserts the `stock_movements` rows.
+6. Applies the deltas to `stock_levels`, and updates `stock_units.location_id/status` for serial items.
+7. After commit, dispatches events (`StockMoved` per batch, plus threshold events).
+
+### 5.2 Movement types and default routes
+
+| Type | From → To | Created by |
+|---|---|---|
+| `opening` | Inventory Adjustment → internal | `ImportOpeningStock` |
+| `receipt` | Suppliers → internal | `ReceiveStock` (modules: purchase receipts) |
+| `issue` | internal → Customers | `IssueStock` (modules: shipments) |
+| `transfer` | internal → internal, or via Transit | `TransferStock`, `ShipTransfer`/`ReceiveTransfer` |
+| `adjustment` | internal ↔ Inventory Adjustment | `PostAdjustment`, `AdjustStock` |
+| `count` | internal ↔ Inventory Adjustment | `PostStockCount` |
+| `scrap` | internal → Scrap | `ScrapStock` |
+| `reversal` | the original route, swapped | `ReverseMovementBatch` |
+
+Modules can register new types through `MovementTypeRegistry::register('production', ...)`, defining which location usages are allowed on each side.
+
+### 5.3 Invariants (each one is enforced and tested)
+1. `quantity > 0`, and `from_location_id ≠ to_location_id`.
+2. The variant's product is `stockable` and active (`consumable` and `service` products are rejected).
+3. Quantity precision does not exceed the base unit's `precision`.
+4. `batch` products need `lot_id`, and the lot belongs to the variant. Moving an expired lot out is blocked unless `lots.allow_expired_issue` is true.
+5. `serial` products need `stock_unit_id` and quantity = 1. The unit's current location must equal `from_location_id`. When the source is a virtual `supplier` or `adjustment` location, the unit's `location_id` must be null or a virtual location, so a unit already in stock can't be received twice. A unit with `status = reserved` can move only between internal locations (its reservation moves with it), or be issued through the reservation that holds it.
+6. **No negative stock**: after the move, `on_hand` at an internal source location must stay ≥ 0, unless `stock.allow_negative` is true. If `stock.enforce_available` is true, the move also may not reduce stock below `reserved − (quantity of reservations fulfilled by this same batch)`. Actions pass `reservationIds` so an issue is never blocked by its own reservation.
+7. A move must not **enter** a non-stockable or inactive internal location. Leaving an inactive location is allowed, so stock can be cleared out before archiving.
+8. Over the whole ledger, Σ(in) − Σ(out) per (variant, projected location, lot) equals `stock_levels.on_hand`. Projected locations are those with `internal` or `transit` usage. This is checked by `inventory:check-integrity`.
+
+### 5.4 Reversals
+`ReverseMovementBatch(batchId, reason)` creates a new batch with `reverses_batch_id` set, holding mirrored `reversal` movements with `reverses_id` set. Each reversal line takes **the original line's `total_cost`**, not the current cost. Unique indexes on both columns guarantee one reversal per batch and per line. Reversal goes through the same invariants: reversing a receipt whose stock was already issued fails with `InsufficientStock`, unless negative stock is allowed. Reversing a document's batches sets the document's status to `reversed` (see each document's state machine for order). The original rows are never touched.
+
+### 5.5 Backdating
+`occurred_at` defaults to now. With `stock.allow_backdating` enabled, it can be set to an earlier date, but never before `stock.lock_date` (a closing date for inventory periods). Balances stay correct because they are order-independent sums. Costing does not recompute retroactively in v1, so the docs must state that backdating affects quantities but not historical costs.
+
+---
+
+## 6. Costing
+
+```php
+interface CostingMethod {
+    /** Returns the line's total cost (BigDecimal). Called under the locks of §5.1. */
+    public function costLine(MovementLine $line, LedgerContext $ctx): BigDecimal;
+    /** Updates layers/averages after the movement row exists. */
+    public function record(StockMovement $movement, LedgerContext $ctx): void;
+}
+```
+
+Every method classifies a line by location usage. **Incoming** means from a non-projected location into a projected one. **Outgoing** means the reverse. **Internal** means projected to projected (transfers, including via Transit).
+
+| Implementation | Behavior |
+|---|---|
+| `WeightedAverageCosting` **(default)** | Incoming: `new_avg = (old_qty·old_avg + in_total) / (old_qty + in_qty)`, where `old_qty` is the variant's total on hand across projected locations (or the location's on hand with location scope), read under lock. **If `old_qty ≤ 0`, then `new_avg = in_total / in_qty`**, which avoids division by zero and sign flips under negative stock. Outgoing: `total_cost = qty × avg`. Internal under global scope: costed at the average, with no change to it. Internal under location scope: outgoing at the source average, incoming at the destination. |
+| `FifoCosting` | Incoming creates a `cost_layer`, after first settling any negative layer in its scope (the difference goes to the next layer's cost as a correction, recorded in `meta`). Outgoing consumes the oldest layers, and `total_cost` is the exact sum of the slices consumed. **When layers run out** (only possible with `allow_negative`), the shortfall is costed at the most recent layer's `unit_cost` (or `standard_cost`, or 0) and booked on the scope's negative layer. Internal under global scope: layers untouched, cost = consumed-layer cost without consuming. Internal under location scope: consumes source layers and creates destination layers with the same costs and received dates. |
+| `StandardCosting` | `total_cost = qty × variants.standard_cost` for every line. |
+| (serial items) | When `stock_units.unit_cost` is set, it overrides the method for that unit. |
+
+- **Scope:** `costing.scope = location` is supported by FIFO (layers carry `location_id`) and by weighted average (the average lives on `stock_levels.average_cost`). It is ignored by standard costing.
+- **Reversals** use the original line's `total_cost` (§5.4), then call `record()` so averages and layers are updated with that cost.
+- **Rounding:** only `unit_cost` is ever rounded (display). `total_cost` and averages keep `cost_precision` decimals, and valuation always sums `total_cost`.
+- Select the method with `config('inventory.costing.method')`. Projects can bind their own. Changing the method only applies from the next movement onward.
+
+---
+
+## 7. Reservations
+
+- `ReserveStock(variant, location, qty, reservable, lot?, unit?, expiresAt?)` requires `available ≥ qty`, unless `stock.allow_negative` is true. It increments `stock_levels.reserved` under the same locking rules. The location must be a **stockable internal** location (not a parent warehouse). The lot is required for batch products and the unit for serial products, so every reservation lands on exactly one `stock_levels` row. Reserving "somewhere in a warehouse" is a module concern: the module picks a bin and then reserves.
+- `ReleaseReservation` and `FulfillReservation` decrement `reserved`. Fulfilling normally happens inside the same transaction as the `IssueStock` that consumes it.
+- `inventory:expire-reservations`, run by the scheduler every minute, releases reservations past `expires_at`.
+- Reserving a serial item sets `stock_units.status = reserved`.
+
+---
+
+## 8. Public API surface
+
+### 8.1 Actions (`Eloysium\Inventory\Actions`)
+Each Action is invokable, resolved from the container, and takes a readonly DTO. It returns a model or a `PostedBatch`. It throws `InventoryException` subclasses (§8.4).
+
+| Action | Purpose |
+|---|---|
+| **Catalog** | |
+| `CreateProduct`, `UpdateProduct`, `ArchiveProduct` | Includes the default variant and unit conversions. |
+| `CreateVariant`, `UpdateVariant`, `ArchiveVariant` | |
+| `CreateLocation`, `MoveLocation`, `ArchiveLocation` | Maintains `full_code`. A location cannot be archived while it holds stock. |
+| `RegisterStockUnits` | Bulk-creates serials, optionally with a receipt. |
+| **Stock** | |
+| `ReceiveStock` | Ad-hoc receipt with cost. |
+| `IssueStock` | Ad-hoc issue. |
+| `TransferStock` | Immediate internal move. |
+| `AdjustStock` | One-line quick adjustment that creates a posted adjustment document. |
+| `ScrapStock` | |
+| `ReverseMovementBatch` | |
+| `ImportOpeningStock` | Takes an iterable of rows (the starter handles file parsing). Fails all-or-nothing, with errors reported per row. |
+| **Documents** | |
+| `CreateAdjustment`, `PostAdjustment`, `CancelAdjustment` | |
+| `CreateTransfer`, `ShipTransfer`, `ReceiveTransfer`, `ResolveTransferDiscrepancy`, `CancelTransfer` | |
+| `StartStockCount`, `RecordCount`, `PostStockCount` | M3 |
+| **Reservations** | `ReserveStock`, `ReleaseReservation`, `FulfillReservation` |
+| **Utility** | `ConvertQuantity` (unit → base unit and back) |
+
+Every stock Action accepts an optional `idempotencyKey`, `occurredAt`, `reason`, `notes`, `meta` and `source` (morph). Outgoing Actions (`IssueStock`, `TransferStock`, `ScrapStock`) also accept `reservationIds`, which are fulfilled in the same transaction (§5.3 #6).
+
+### 8.2 Queries (`Eloysium\Inventory\Queries`), read-only
+- `StockQuery::for($variant)->at($location)->withDescendants()->onHand()|available()|reserved()`
+- `StockQuery::byLot($variant, $location)` and `expiringBefore($date)`
+- `MovementQuery`: filterable history for a variant, location, lot, unit or source
+- `StockValuation::asOf($date)`: quantity × cost per variant and location
+- `ReorderQuery::belowMinimum()`
+
+Starters build tables and dashboards from these, so no SQL lives in the UI layer.
+
+### 8.3 Events (`Eloysium\Inventory\Events`), dispatched after commit
+| Event | Payload |
+|---|---|
+| `StockMoved` | `PostedBatch` (every movement in the batch) |
+| `StockBelowReorderPoint` | variant, location, available, rule |
+| `StockReturnedAboveReorderPoint` | variant, location |
+| `LotExpiringSoon` | Fired by `inventory:check-expiry` |
+| `AdjustmentPosted`, `TransferShipped`, `TransferReceived`, `StockCountPosted` | document |
+| `MovementBatchReversed` | original and reversal batch |
+| `StockReserved`, `ReservationReleased`, `ReservationFulfilled` | reservation |
+| `ProductCreated/Updated/Archived`, `VariantCreated/Updated/Archived`, `LocationCreated/Updated/Archived` | model |
+
+Before-hooks for vetoing a post use the `MovementGuard` contract (§9.2), not events.
+
+### 8.4 Exceptions
+Every exception extends `Eloysium\Inventory\Exceptions\InventoryException`. Each has a stable `code()` string so UIs can translate it:
+
+`InsufficientStock`, `InsufficientAvailableStock`, `LotRequired`, `LotExpired`, `SerialRequired`, `SerialNotAtLocation`, `SerialAlreadyExists`, `InvalidLocation`, `LocationNotStockable`, `InvalidQuantityPrecision`, `InvalidUnitConversion`, `TrackingTypeLocked`, `DocumentStateInvalid`, `MovementAlreadyReversed`, `BeforeLockDate`, `NonStockableProduct`, `IdempotencyKeyConflict`, `ReservationInvalid`.
+
+### 8.5 HTTP API (optional, off by default)
+- `config('inventory.api.enabled')` registers routes under `config('inventory.api.prefix')` (default `api/inventory`) with configurable middleware (default `['api', 'auth:sanctum']`).
+- Thin controllers call the Actions and return `JsonResource`s from `Eloysium\Inventory\Http\Resources`. Both starters reuse these resources, and the Inertia starter uses them for page props.
+- Endpoints: CRUD for products, variants, locations and categories; `GET stock`, `GET movements`; `POST receive|issue|transfer|adjust`; document endpoints; and an `Idempotency-Key` header mapped to `idempotencyKey`.
+- Authorization goes through Gate abilities (§9.6).
+
+---
+
+## 9. Extension points
+
+### 9.1 Configuration (`config/inventory.php`, abridged)
+```php
+return [
+    'table_prefix' => 'inv_',
+    'features' => [
+        'lots' => false,
+        'serials' => false,
+        'reservations' => true,
+        'stock_counts' => true,
+    ],
+    'stock' => [
+        'allow_negative' => false,
+        'enforce_available' => false,
+        'allow_backdating' => false,
+        'lock_date' => null,
+    ],
+    'transfers' => ['two_step' => true],
+    'lots' => ['allow_expired_issue' => false, 'expiry_warning_days' => 30],
+    'costing' => [
+        'method' => 'weighted_average',   // weighted_average | fifo | standard | FQCN
+        'scope' => 'global',              // global | location
+        'currency' => env('INVENTORY_CURRENCY'), // required; set at install, no default
+        'cost_precision' => 6,
+    ],
+    'categories' => ['max_depth' => 5],
+    'models' => [                         // override with your own subclasses
+        'product' => \Eloysium\Inventory\Models\Product::class,
+        'variant' => \Eloysium\Inventory\Models\Variant::class,
+        'location' => \Eloysium\Inventory\Models\Location::class,
+        // ... every model
+    ],
+    'user_model' => null,                 // defaults to auth provider model
+    'api' => ['enabled' => false, 'prefix' => 'api/inventory', 'middleware' => ['api', 'auth:sanctum']],
+    'numbering' => [
+        'adjustment' => ['prefix' => 'ADJ-', 'padding' => 6],
+        'transfer' => ['prefix' => 'TRF-', 'padding' => 6],
+        'stock_count' => ['prefix' => 'CNT-', 'padding' => 6],
+    ],
+    'unit_conversions' => [ /* g↔kg, ml↔l, ... */ ],
+];
+```
+
+### 9.2 Contracts (bind your own in a service provider)
+| Contract | Default | Purpose |
+|---|---|---|
+| `CostingMethod` | `WeightedAverageCosting` | §6 |
+| `SkuGenerator` | `PatternSkuGenerator` (`{CATEGORY}-{SEQ}`) | Generates a SKU when none is given. |
+| `NumberGenerator` | `SequenceNumberGenerator` | Document numbers. |
+| `MovementGuard` (tagged, many) | none | Called before posting; throws to veto. Used for project-specific business rules. |
+| `CurrentUserResolver` | `auth()->id()` | Fills `created_by` (useful for queue jobs and imports). |
+| `LocationStockPolicy` | Uses the `is_stockable` flag | Decides whether a location accepts stock. |
+
+### 9.3 Model overrides
+Every relationship and query resolves models through `Inventory::model('product')`, which reads `config('inventory.models')`. A project can extend `Product` to add relations or casts without forking. Morph aliases are registered with `Relation::enforceMorphMap`.
+
+### 9.4 Custom fields
+- Definitions live in `custom_field_definitions`. Values sit in each entity's `custom_fields` JSON column.
+- A `HasCustomFields` trait provides `customField('warranty_months')` and `setCustomFields([...])`, and validates values against the definitions with Laravel's validator.
+- `CustomFields::rulesFor('product')` and `CustomFields::definitionsFor('product')` give starters what they need to render forms automatically in Filament or Vue.
+- Filterable fields: indexed generated columns are a v2 concern. v1 filters with JSON path queries.
+
+### 9.5 Reason codes
+Adjustment and scrap reasons such as `damaged`, `lost`, `found`, `expired` and `correction` come from config and can be extended per project. A reason is stored as a string on the movement.
+
+### 9.6 Authorization
+Core does **not** depend on any permissions package. It ships:
+- An `Ability` enum: `inventory.products.view|manage`, `inventory.locations.manage`, `inventory.stock.view|receive|issue|transfer|adjust|reverse`, `inventory.counts.manage`, `inventory.reservations.manage`, `inventory.settings.manage`.
+- Policies that check those abilities through `Gate`.
+- A `PermissionSeeder` helper that returns the ability list, so starters can seed spatie/laravel-permission or a package of their choice.
+
+Actions do **not** authorize. Callers (controllers, Filament resources) authorize, which keeps Actions usable from queues and imports.
+
+---
+
+## 10. Console commands
+| Command | Purpose |
+|---|---|
+| `inventory:install` | Publish config, run migrations, seed system locations and base units. |
+| `inventory:rebuild-levels {--variant=}` | Recompute `stock_levels` and serial unit locations from the ledger. |
+| `inventory:check-integrity` | Compare the ledger with the projection and report drift (non-zero exit code if any). Meant for the scheduler. |
+| `inventory:expire-reservations` | §7 |
+| `inventory:check-reorder` | Re-evaluate reorder rules and fire events (backstop for missed events). |
+| `inventory:check-expiry` | Fire `LotExpiringSoon`. |
+
+---
+
+## 11. Integration points for modules (preview)
+Module specs (purchasing, sales, warehouse, assets) build only on these:
+- **Documents** call the stock Actions with `source` set to their line model, which gives traceability from a movement back to its PO line.
+- **New movement types** go through `MovementTypeRegistry`.
+- **Reservations** use `ReserveStock` with the module's line as the `reservable`.
+- **Custom fields** come from registering a new `entity` alias.
+- **Rules** are added as `MovementGuard` implementations.
+- **Assets module**: assignment is a module concern (`asset_assignments` referencing `stock_units`). Core only knows the location and status.
+
+---
+
+## 12. Directory layout
+```
+inventory-core/
+├── composer.json
+├── config/inventory.php
+├── database/
+│   ├── migrations/
+│   └── seeders/ (SystemLocationsSeeder, UnitsSeeder)
+├── docs/SPEC.md
+├── routes/api.php
+├── src/
+│   ├── InventoryServiceProvider.php
+│   ├── Inventory.php                (facade root: model resolution, registries)
+│   ├── Actions/{Catalog,Stock,Documents,Reservations}/
+│   ├── Contracts/
+│   ├── Costing/
+│   ├── Data/                        (readonly DTOs)
+│   ├── Enums/                       (TrackingType, LocationUsage, MovementType, Ability…)
+│   ├── Events/
+│   ├── Exceptions/
+│   ├── Http/{Controllers,Requests,Resources}/
+│   ├── Ledger/                      (StockLedger, MovementBatch, PostedBatch, locking)
+│   ├── Models/
+│   ├── Policies/
+│   ├── Queries/
+│   ├── Support/                     (Quantity value object over brick/math, CustomFields)
+│   └── Console/
+└── tests/
+    ├── Arch/
+    ├── Unit/
+    └── Feature/
+```
+
+---
+
+## 13. Quality bar
+- **Architecture tests**: `src` must not use `Filament`, `Inertia` or `Livewire`. Only `Ledger` may write `StockMovement`/`StockLevel`. Actions must not call `auth()` or `request()`. Enums are backed.
+- **Ledger tests**: one test per invariant in §5.3, including negative cases.
+- **Property-style test**: run random sequences of receive, issue, transfer, adjust and reverse, then assert after each step that the projection equals the ledger sum and that no internal location goes negative.
+- **Concurrency test**: on MySQL/Postgres only, in CI with a real database. Run two parallel issues against the last unit; exactly one should succeed.
+- **Costing tests**: hand-computed scenarios for FIFO and weighted average, including layer spanning and transfers.
+- **Static analysis**: Larastan level 8. CI matrix of PHP 8.3/8.4 × the supported Laravel versions × MySQL/Postgres.
+
+---
+
+## 14. Milestones
+| Milestone | Scope | Done when |
+|---|---|---|
+| **M1 Foundation** | Package skeleton, config, enums, Quantity value object, migrations for catalog and locations, catalog Actions, model overrides, custom fields, arch tests | Products, variants and the location tree can be created in testbench. |
+| **M2 Ledger** | Batches and idempotency, `StockLedger` with the full lock order, movements, levels (internal + transit), Receive/Issue/Transfer/Scrap/Reverse, **numbering + adjustment documents** (so `AdjustStock` and document reversal work), weighted average costing (both scopes), events, integrity and rebuild commands | Every §5.3 invariant is tested, the property test is green, and the concurrency test passes on MySQL and Postgres. |
+| **M3 Documents** | Two-step transfers with discrepancy resolution, stock counts, opening stock import | Full document flows pass, including reversal. |
+| **M4 Tracking** | Lots and expiry, serial units, FIFO and standard costing | Tests for batch and serial invariants plus FIFO scenarios. |
+| **M5 Reservations + API** | Reservations, queries, valuation, reorder rules, HTTP API and resources | Ready for `inventory-filament` to use from start to finish. Tag **v0.1.0**. |
+
+`inventory-filament` development can start in parallel from M2, through the path repository.
+
+---
+
+## 15. Decisions (resolved 2026-12-22)
+1. **Package**: `eloysium/inventory-core`, namespace `Eloysium\Inventory`.
+2. **Currency**: no default. `inventory:install` asks for it and writes `INVENTORY_CURRENCY` to `.env`. It is display-only, so posting stock never depends on it.
+3. **Negative stock**: off by default (`stock.allow_negative = false`). Projects opt in.
+4. **Laravel support**: the latest two major versions.
+5. **Asset depreciation**: belongs in the assets module, not core costing.
+6. **Table prefix**: `inv_` by default, configurable.
+7. **Backdated valuation**: not exact in v1. Quantities are always exact; costs follow posting order (see §5.5). Exact recalculation may come in a later version.
+
+No open questions remain for v0.1.
