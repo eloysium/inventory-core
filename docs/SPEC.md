@@ -49,7 +49,7 @@ Each client project installs one starter (one install per client, single-tenant)
 | PHP | `^8.3` |
 | Laravel | The latest two majors (`^12.0 \|\| ^13.0` at time of writing; confirm at scaffold time) |
 | Databases | MySQL 8+, PostgreSQL 14+, SQLite (tests only) |
-| Runtime deps | `illuminate/support`, `illuminate/database`, `illuminate/events`, `brick/math` |
+| Runtime deps | `illuminate/*` (support, database, events, console, validation, contracts), `brick/math` `>=0.14 <2.0` (Laravel 12 caps it below 0.15; its RoundingMode case names changed in 1.0, so code resolves them through `Support\Rounding`) |
 | Dev deps | `orchestra/testbench`, `pestphp/pest`, `pestphp/pest-plugin-arch`, `larastan/larastan` |
 
 ---
@@ -170,11 +170,12 @@ A single tree holds both physical and virtual locations.
 | parent_id | fk nullable | |
 | type | enum `warehouse, zone, bin, virtual` | |
 | usage | enum `internal, supplier, customer, adjustment, transit, production, scrap` | `internal` = physical stock that counts as on hand. |
-| code | string | Unique among siblings. |
+| code | string | Trimmed and upper-cased, so uniqueness behaves the same on every database. May not contain `/`. |
 | full_code | string unique | Materialized path, e.g. `WH1/A/01-03`. |
 | name | string | |
 | is_stockable | bool | Whether stock can sit directly here. Default true for bins and warehouses without children. |
 | is_active | bool | |
+| is_system | bool | Set on the seeded virtual locations; they cannot be updated, moved or archived. |
 | custom_fields | json nullable | |
 
 The installer seeds these **system virtual locations** (no parent): `Suppliers`, `Customers`, `Inventory Adjustment`, `Scrap`, `Transit`. They are looked up by `usage`, never by id.
@@ -254,7 +255,7 @@ The `StockMovement` model throws on `update()`/`delete()`. The integrity check (
 | average_cost | decimal(20,6) nullable | Only used by `weighted_average` with `costing.scope = location`. |
 | unique | (variant_id, location_id, lot_key) | |
 
-`available = on_hand − reserved` is computed, not stored. Transit rows count toward total stock and valuation, but never toward `available`. Totals at warehouse level are aggregated by querying descendants through `full_code LIKE 'WH1/%'`.
+`available = on_hand − reserved` is computed, not stored. Transit rows count toward total stock and valuation, but never toward `available`. Totals at warehouse level are aggregated by querying descendants through `full_code LIKE 'WH1/%' ESCAPE '!'`. The explicit escape is needed because SQLite has no default and `_` is common in codes.
 
 #### `stock_reservations`
 | Column | Type | Notes |
@@ -427,9 +428,11 @@ Each Action is invokable, resolved from the container, and takes a readonly DTO.
 | Action | Purpose |
 |---|---|
 | **Catalog** | |
-| `CreateProduct`, `UpdateProduct`, `ArchiveProduct` | Includes the default variant and unit conversions. |
+| `CreateProduct`, `UpdateProduct`, `ArchiveProduct` | Creates the default variant and unit conversions. `type`, `tracking_type` and `base_unit_id` are fixed at creation; changing them safely needs the ledger (M2). |
+| `CreateCategory`, `UpdateCategory` | Enforces max depth (including the moved subtree) and prevents cycles. |
+| `SetDefaultVariant` | |
 | `CreateVariant`, `UpdateVariant`, `ArchiveVariant` | |
-| `CreateLocation`, `MoveLocation`, `ArchiveLocation` | Maintains `full_code`. A location cannot be archived while it holds stock. |
+| `CreateLocation`, `UpdateLocation`, `MoveLocation`, `ArchiveLocation` | Maintains `full_code` for the whole subtree. Archiving needs all children archived first; the "no stock on hand" rule arrives with the ledger in M2. |
 | `RegisterStockUnits` | Bulk-creates serials, optionally with a receipt. |
 | **Stock** | |
 | `ReceiveStock` | Ad-hoc receipt with cost. |
@@ -472,7 +475,7 @@ Starters build tables and dashboards from these, so no SQL lives in the UI layer
 Before-hooks for vetoing a post use the `MovementGuard` contract (§9.2), not events.
 
 ### 8.4 Exceptions
-Every exception extends `Eloysium\Inventory\Exceptions\InventoryException`. Each has a stable `code()` string so UIs can translate it:
+Every exception extends `Eloysium\Inventory\Exceptions\InventoryException`. Each has a stable `errorCode()` string so UIs can translate it (`getCode()` is reserved by PHP):
 
 `InsufficientStock`, `InsufficientAvailableStock`, `LotRequired`, `LotExpired`, `SerialRequired`, `SerialNotAtLocation`, `SerialAlreadyExists`, `InvalidLocation`, `LocationNotStockable`, `InvalidQuantityPrecision`, `InvalidUnitConversion`, `TrackingTypeLocked`, `DocumentStateInvalid`, `MovementAlreadyReversed`, `BeforeLockDate`, `NonStockableProduct`, `IdempotencyKeyConflict`, `ReservationInvalid`.
 
@@ -539,7 +542,7 @@ return [
 | `LocationStockPolicy` | Uses the `is_stockable` flag | Decides whether a location accepts stock. |
 
 ### 9.3 Model overrides
-Every relationship and query resolves models through `Inventory::model('product')`, which reads `config('inventory.models')`. A project can extend `Product` to add relations or casts without forking. Morph aliases are registered with `Relation::enforceMorphMap`.
+Every relationship and query resolves models through `Inventory::model('product', Product::class)`, which reads `config('inventory.models')` and requires the override to extend the package model. A project can extend `Product` to add relations or casts without forking. Morph aliases (`inventory.product`, `inventory.location`, …) are registered with `Relation::morphMap`, **not** `enforceMorphMap`, which would break the host app's own polymorphic relations.
 
 ### 9.4 Custom fields
 - Definitions live in `custom_field_definitions`. Values sit in each entity's `custom_fields` JSON column.
