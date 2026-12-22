@@ -65,6 +65,11 @@ return [
         'location' => \Eloysium\Inventory\Models\Location::class,
         'custom_field_definition' => \Eloysium\Inventory\Models\CustomFieldDefinition::class,
         'sequence' => \Eloysium\Inventory\Models\Sequence::class,
+        'stock_movement_batch' => \Eloysium\Inventory\Models\StockMovementBatch::class,
+        'stock_movement' => \Eloysium\Inventory\Models\StockMovement::class,
+        'stock_level' => \Eloysium\Inventory\Models\StockLevel::class,
+        'stock_adjustment' => \Eloysium\Inventory\Models\StockAdjustment::class,
+        'stock_adjustment_line' => \Eloysium\Inventory\Models\StockAdjustmentLine::class,
     ],
 
     'user_model' => null,

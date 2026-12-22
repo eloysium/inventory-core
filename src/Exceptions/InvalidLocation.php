@@ -54,6 +54,11 @@ class InvalidLocation extends InventoryException
         return self::make("Location [{$fullCode}] is archived and cannot have child locations.", ["full_code" => $fullCode]);
     }
 
+    public static function hasStock(string $fullCode): self
+    {
+        return self::make("Location [{$fullCode}] still holds stock and cannot be archived.", ["full_code" => $fullCode]);
+    }
+
     public static function systemMissing(string $usage): self
     {
         return self::make("System location for usage [{$usage}] is missing. Run inventory:install.", ["usage" => $usage]);

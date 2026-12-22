@@ -1,0 +1,56 @@
+<?php
+
+namespace Eloysium\Inventory\Ledger;
+
+use Brick\Math\BigDecimal;
+use Eloysium\Inventory\Models\Location;
+use Eloysium\Inventory\Models\Variant;
+use Eloysium\Inventory\Support\Quantity;
+
+/**
+ * One line of a posting, before it is written.
+ */
+final readonly class PlannedMovement
+{
+    /**
+     * @param  BigDecimal|null  $unitCost  Cost per base unit for incoming stock (receipts, additions).
+     * @param  BigDecimal|null  $presetTotalCost  Fixed total cost; reversals use the original line's cost.
+     */
+    public function __construct(
+        public Variant $variant,
+        public Location $from,
+        public Location $to,
+        public Quantity $quantity,
+        public ?BigDecimal $unitCost = null,
+        public ?BigDecimal $presetTotalCost = null,
+        public ?int $reversesId = null,
+    ) {}
+
+    public function isIncoming(): bool
+    {
+        return ! $this->from->usage->isProjected() && $this->to->usage->isProjected();
+    }
+
+    public function isOutgoing(): bool
+    {
+        return $this->from->usage->isProjected() && ! $this->to->usage->isProjected();
+    }
+
+    public function isInternal(): bool
+    {
+        return $this->from->usage->isProjected() && $this->to->usage->isProjected();
+    }
+
+    /** @return array<string, mixed> */
+    public function fingerprint(): array
+    {
+        return [
+            'variant' => $this->variant->id,
+            'from' => $this->from->id,
+            'to' => $this->to->id,
+            'quantity' => (string) $this->quantity,
+            'unit_cost' => $this->unitCost === null ? null : (string) $this->unitCost,
+            'reverses' => $this->reversesId,
+        ];
+    }
+}

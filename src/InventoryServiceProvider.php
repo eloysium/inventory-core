@@ -2,10 +2,16 @@
 
 namespace Eloysium\Inventory;
 
+use Eloysium\Inventory\Console\CheckIntegrityCommand;
 use Eloysium\Inventory\Console\InstallCommand;
+use Eloysium\Inventory\Console\RebuildLevelsCommand;
+use Eloysium\Inventory\Contracts\CostingMethod;
 use Eloysium\Inventory\Contracts\CurrentUserResolver;
 use Eloysium\Inventory\Contracts\NumberGenerator;
 use Eloysium\Inventory\Contracts\SkuGenerator;
+use Eloysium\Inventory\Costing\StandardCosting;
+use Eloysium\Inventory\Costing\WeightedAverageCosting;
+use Eloysium\Inventory\Exceptions\InvalidConfiguration;
 use Eloysium\Inventory\Support\AuthCurrentUserResolver;
 use Eloysium\Inventory\Support\PatternSkuGenerator;
 use Eloysium\Inventory\Support\SequenceNumberGenerator;
@@ -21,6 +27,7 @@ class InventoryServiceProvider extends ServiceProvider
         $this->app->bindIf(SkuGenerator::class, PatternSkuGenerator::class);
         $this->app->bindIf(NumberGenerator::class, SequenceNumberGenerator::class);
         $this->app->bindIf(CurrentUserResolver::class, AuthCurrentUserResolver::class);
+        $this->app->bindIf(CostingMethod::class, fn ($app) => $app->make(self::costingClass()));
     }
 
     public function boot(): void
@@ -37,8 +44,26 @@ class InventoryServiceProvider extends ServiceProvider
                 __DIR__.'/../database/migrations' => database_path('migrations'),
             ], 'inventory-migrations');
 
-            $this->commands([InstallCommand::class]);
+            $this->commands([InstallCommand::class, RebuildLevelsCommand::class, CheckIntegrityCommand::class]);
         }
+    }
+
+    /** @return class-string<CostingMethod> */
+    public static function costingClass(): string
+    {
+        $method = config('inventory.costing.method', 'weighted_average');
+
+        $class = match ($method) {
+            'weighted_average' => WeightedAverageCosting::class,
+            'standard' => StandardCosting::class,
+            default => $method,
+        };
+
+        if (! is_string($class) || ! is_a($class, CostingMethod::class, true)) {
+            throw InvalidConfiguration::missing('inventory.costing.method (weighted_average, standard, or a CostingMethod class)');
+        }
+
+        return $class;
     }
 
     /**
