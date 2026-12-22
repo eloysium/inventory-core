@@ -44,4 +44,6 @@ it('install command writes the currency to the env file', function () {
 
     @unlink($dir.'/.env');
     @rmdir($dir);
+    // The command publishes config into Testbench's skeleton app; don't leave it behind.
+    @unlink(config_path('inventory.php'));
 });

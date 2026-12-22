@@ -3,16 +3,18 @@
     "description": "Headless inventory engine for Laravel: an auditable double-entry stock ledger with multi-location stock, lots & serials, FIFO/average costing, and reservations.",
     "type": "library",
     "license": "proprietary",
-    "keywords": ["laravel", "inventory", "inventory-management", "stock-management", "warehouse", "headless"],
+    "keywords": [
+        "laravel",
+        "inventory",
+        "inventory-management",
+        "stock-management",
+        "warehouse",
+        "headless"
+    ],
     "require": {
         "php": "^8.3",
         "brick/math": ">=0.14 <2.0",
-        "illuminate/console": "^12.0 || ^13.0",
-        "illuminate/contracts": "^12.0 || ^13.0",
-        "illuminate/database": "^12.0 || ^13.0",
-        "illuminate/events": "^12.0 || ^13.0",
-        "illuminate/support": "^12.0 || ^13.0",
-        "illuminate/validation": "^12.0 || ^13.0"
+        "laravel/framework": "^12.0 || ^13.0"
     },
     "require-dev": {
         "larastan/larastan": "^3.0",
