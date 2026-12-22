@@ -24,6 +24,7 @@ Each client project installs one starter (one install per client, single-tenant)
 - Accounting/GL, POS, e-commerce sync, multi-currency costing.
 - Multi-tenancy. There is one install per client.
 - Purchasing, sales and asset assignment documents. These are separate module specs, built on the hooks in §11.
+- Sales and purchasing analytics (revenue, margin, supplier performance, ABC by sales value). They need prices and partners that core doesn't store; modules add them on top of the §8.6 reports.
 
 ---
 
@@ -460,7 +461,7 @@ Every stock Action accepts an optional `idempotencyKey`, `occurredAt`, `reason`,
 - `StockValuation::asOf($date)`: quantity × cost per variant and location
 - `ReorderQuery::belowMinimum()`
 
-Starters build tables and dashboards from these, so no SQL lives in the UI layer.
+Starters build tables and dashboards from these, so no SQL lives in the UI layer. Reports built on them are specified in §8.6.
 
 ### 8.3 Events (`Eloysium\Inventory\Events`), dispatched after commit
 | Event | Payload |
@@ -486,6 +487,46 @@ Every exception extends `Eloysium\Inventory\Exceptions\InventoryException`. Each
 - Thin controllers call the Actions and return `JsonResource`s from `Eloysium\Inventory\Http\Resources`. Both starters reuse these resources, and the Inertia starter uses them for page props.
 - Endpoints: CRUD for products, variants, locations and categories; `GET stock`, `GET movements`; `POST receive|issue|transfer|adjust`; document endpoints; and an `Idempotency-Key` header mapped to `idempotencyKey`.
 - Authorization goes through Gate abilities (§9.6).
+
+### 8.6 Reporting
+Core supplies the **data** for inventory reports; starters supply the screens, charts and exports (CSV, Excel, PDF). Every report is a read-only class in `Eloysium\Inventory\Reports`, built only from the ledger (`stock_movements`), the projection (`stock_levels`) and document tables, so it is always consistent with posted stock.
+
+#### Shared contract
+- **Input**: a readonly `ReportFilter` DTO. Every field is optional and each report documents which it honours:
+  `from`, `to` (business dates, on `occurred_at`); `asOf`; `locations` (each includes its subtree); `categories` (include subcategories); `products`, `variants`; `types` (movement types); `reasons`; `includeTransit` (default true for quantity and value, never counted as available); `includeArchived` (default false); `groupBy` (report-specific: `variant`, `product`, `category`, `location`, `warehouse`, `reason`, `day`, `month`).
+- **Output**: a `ReportResult` with `rows()` (a `LazyCollection` of readonly row DTOs), `paginate($perPage)` (keyset pagination where the report has a natural order), `totals()` (one row DTO), and `meta` (filter echo, currency, generated_at).
+- **Numbers**: quantities and money are decimal strings (scale 6 for quantity, `cost_precision` for money); never floats. Quantities are in base units, with the base unit code on each row. Money is display-only in `INVENTORY_CURRENCY`.
+- **As-of semantics**: an as-of figure sums movements with `occurred_at ≤ asOf`. Quantities are exact even with backdating; values follow posting order (§5.5, §15 #7).
+- **Exports**: `rows()` streams with a cursor, so a starter can write a 1M-row CSV in constant memory.
+- **Authorization**: reports do no auth. Starters gate them with the `inventory.reports.view` ability (§9.6).
+
+#### Reports
+| # | Report | What it answers | Source | Milestone |
+|---|---|---|---|---|
+| R1 | `StockOnHandReport` | Current on hand, reserved, available and value per variant × location; grouped up to warehouse, category or product. | `stock_levels` (+ average or FIFO layers for value) | M2 data, report M5 |
+| R2 | `StockAsOfReport` | On hand and value per variant × location at a past date. | ledger sums to `asOf` | M5 |
+| R3 | `StockCardReport` | Stock card (kardex) for one variant, optionally one location subtree: opening balance at `from`, every movement in the period with in, out, running balance, unit and total cost, reason, source and user, then the closing balance. | ledger, ordered `(occurred_at, id)` | M5 |
+| R4 | `MovementSummaryReport` | Per period and group: opening, received, issued, transferred in, transferred out, adjusted +/−, counted +/−, scrapped, closing; quantity and value. Opening + net = closing is asserted in tests. | ledger | M5 |
+| R5 | `ValuationReport` | Inventory value at `asOf` (default now) by variant, location, warehouse or category; reconciles with R1 when `asOf` is now. | ledger `total_cost` sums | M5 |
+| R6 | `ShrinkageReport` | Losses and gains from adjustments, counts and scrap, by reason, location and period; quantity and value. | ledger (types `adjustment`, `count`, `scrap`) | M5 |
+| R7 | `CountVarianceReport` | For a stock count: system vs counted quantity, difference and its value, per line, with totals and accuracy % (lines with zero difference / lines counted). | `stock_count_lines` (stored at posting) | M3 |
+| R8 | `InTransitReport` | Open transfers: shipped, received, outstanding, value and age since `shipped_at`; plus discrepancies awaiting resolution. | `stock_transfers` + ledger | M3 |
+| R9 | `ReorderReport` | Variants at or below their reorder point: available, min, max, suggested quantity. | `reorder_rules` + `stock_levels` | M5 |
+| R10 | `ExpiryReport` | Lots expiring before a date, with on hand and value per location. | `lots` + `stock_levels` | M4 |
+| R11 | `AgingReport` | Slow-moving and dead stock: on hand with the last inbound and last outbound date per variant × location, bucketed (0–30, 31–90, 91–180, 180+ days since last outbound). | ledger + `stock_levels` | M5 |
+| — | Integrity | Drift between ledger and projection. | `inventory:check-integrity` (exists) | M2 |
+
+R1 and R5 must agree to the cent for the same scope at the same instant, and R4's closing must equal R2 at `to`; these reconciliations are part of the test suite, run against the M2 property-test data.
+
+#### Schema and behaviour this requires
+These land before M3 builds on them. v0.1 is not tagged, so the M2 migration is amended in place rather than adding a migration.
+1. **`stock_movements` indexes**: replace the single-column `(from_location_id)` and `(to_location_id)` with `(from_location_id, occurred_at)` and `(to_location_id, occurred_at)` (as-of and period queries per location), and add `(type, occurred_at)` (R6, R4 by type). `(variant_id, occurred_at)` stays, for R3.
+2. **Movement source = document line.** A movement's `source` is the line that caused it (`stock_adjustment_lines`, `stock_transfer_lines`, `stock_count_lines`); the batch's `source` stays the document header. `PlannedMovement` gains an optional per-line source. This gives per-line drill-down from any report row to its document.
+3. **`stock_count_lines`** stores, at posting: `system_quantity` (on hand as of `counted_at`), `difference_quantity`, `difference_cost`, plus `reason` (default from the count). R7 reads these, so the variance never changes after posting.
+4. **`stock_transfer_lines`**: no change; value in transit comes from the ship movements.
+
+#### Performance
+Reports run directly on the ledger in v0.1, relying on the indexes above. Period-closing snapshots, which the as-of reports (R2, R4, R5) would start from on very large ledgers, are deferred until a project needs them (§15 #8).
 
 ---
 
@@ -557,7 +598,7 @@ Adjustment and scrap reasons such as `damaged`, `lost`, `found`, `expired` and `
 
 ### 9.6 Authorization
 Core does **not** depend on any permissions package. It ships:
-- An `Ability` enum: `inventory.products.view|manage`, `inventory.locations.manage`, `inventory.stock.view|receive|issue|transfer|adjust|reverse`, `inventory.counts.manage`, `inventory.reservations.manage`, `inventory.settings.manage`.
+- An `Ability` enum: `inventory.products.view|manage`, `inventory.locations.manage`, `inventory.stock.view|receive|issue|transfer|adjust|reverse`, `inventory.counts.manage`, `inventory.reservations.manage`, `inventory.reports.view`, `inventory.settings.manage`.
 - Policies that check those abilities through `Gate`.
 - A `PermissionSeeder` helper that returns the ability list, so starters can seed spatie/laravel-permission or a package of their choice.
 
@@ -638,9 +679,9 @@ inventory-core/
 |---|---|---|
 | **M1 Foundation** | Package skeleton, config, enums, Quantity value object, migrations for catalog and locations, catalog Actions, model overrides, custom fields, arch tests | Products, variants and the location tree can be created in testbench. |
 | **M2 Ledger** | Batches and idempotency, `StockLedger` with the full lock order, movements, levels (internal + transit), Receive/Issue/Transfer/Scrap/Reverse, **numbering + adjustment documents** (so `AdjustStock` and document reversal work), weighted average costing (both scopes), events, integrity and rebuild commands | Every §5.3 invariant is tested, the property test is green, and the concurrency test passes on MySQL and Postgres. |
-| **M3 Documents** | Two-step transfers with discrepancy resolution, stock counts, opening stock import | Full document flows pass, including reversal. |
-| **M4 Tracking** | Lots and expiry, serial units, FIFO and standard costing | Tests for batch and serial invariants plus FIFO scenarios. |
-| **M5 Reservations + API** | Reservations, queries, valuation, reorder rules, HTTP API and resources | Ready for `inventory-filament` to use from start to finish. Tag **v0.1.0**. |
+| **M3 Documents** | Reporting groundwork (§8.6: movement indexes, per-line movement source), two-step transfers with discrepancy resolution, stock counts with stored variance, opening stock import, `CountVarianceReport` and `InTransitReport` | Full document flows pass, including reversal. |
+| **M4 Tracking** | Lots and expiry, serial units, FIFO and standard costing, `ExpiryReport` | Tests for batch and serial invariants plus FIFO scenarios. |
+| **M5 Reservations + API** | Reservations, queries, the remaining §8.6 reports with their reconciliation tests, reorder rules, HTTP API and resources | Ready for `inventory-filament` to use from start to finish. Tag **v0.1.0**. |
 
 `inventory-filament` development can start in parallel from M2, through the path repository.
 
@@ -654,5 +695,6 @@ inventory-core/
 5. **Asset depreciation**: belongs in the assets module, not core costing.
 6. **Table prefix**: `inv_` by default, configurable.
 7. **Backdated valuation**: not exact in v1. Quantities are always exact; costs follow posting order (see §5.5). Exact recalculation may come in a later version.
+8. **Reporting** (decided 2026-12-22): core ships the inventory reports in §8.6, including the aging report (R11); starters build their UI and exports. Sales and purchasing analytics belong to modules. Period-closing snapshots for faster as-of reports come after v0.1, when a project needs them.
 
 No open questions remain for v0.1.
