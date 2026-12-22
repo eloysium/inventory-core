@@ -28,4 +28,9 @@ class InvalidQuantity extends InventoryException
     {
         return self::make("Quantity [{$value}] must be greater than zero.", ["value" => $value]);
     }
+
+    public static function exceeds(string $value, string $limit): self
+    {
+        return self::make("Quantity [{$value}] exceeds the allowed [{$limit}].", ['value' => $value, 'limit' => $limit]);
+    }
 }

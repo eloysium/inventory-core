@@ -4,6 +4,8 @@ namespace Eloysium\Inventory\Actions\Catalog;
 
 use Eloysium\Inventory\Exceptions\InvalidProduct;
 use Eloysium\Inventory\Models\Variant;
+use Eloysium\Inventory\Support\StockPresence;
+use Illuminate\Support\Facades\DB;
 
 final class ArchiveVariant
 {
@@ -13,8 +15,11 @@ final class ArchiveVariant
             throw InvalidProduct::cannotArchiveDefaultVariant($variant->sku);
         }
 
-        $variant->is_active = false;
-        $variant->save();
-        $variant->delete();
+        DB::transaction(function () use ($variant): void {
+            StockPresence::assertNone([$variant->id]);
+            $variant->is_active = false;
+            $variant->save();
+            $variant->delete();
+        });
     }
 }

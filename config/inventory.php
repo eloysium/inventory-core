@@ -70,6 +70,10 @@ return [
         'stock_level' => \Eloysium\Inventory\Models\StockLevel::class,
         'stock_adjustment' => \Eloysium\Inventory\Models\StockAdjustment::class,
         'stock_adjustment_line' => \Eloysium\Inventory\Models\StockAdjustmentLine::class,
+        'stock_transfer' => \Eloysium\Inventory\Models\StockTransfer::class,
+        'stock_transfer_line' => \Eloysium\Inventory\Models\StockTransferLine::class,
+        'stock_count' => \Eloysium\Inventory\Models\StockCount::class,
+        'stock_count_line' => \Eloysium\Inventory\Models\StockCountLine::class,
     ],
 
     'user_model' => null,

@@ -8,6 +8,8 @@ use Eloysium\Inventory\Inventory;
 use Eloysium\Inventory\Models\Variant;
 use Eloysium\Inventory\Support\Quantity;
 use Eloysium\Inventory\Support\Skus;
+use Eloysium\Inventory\Support\StockPresence;
+use Illuminate\Support\Facades\DB;
 
 final class UpdateVariant
 {
@@ -56,7 +58,15 @@ final class UpdateVariant
             $variant->setCustomFields($customFields);
         }
 
-        $variant->save();
+        $deactivating = $variant->isDirty('is_active') && ! $variant->is_active;
+
+        DB::transaction(function () use ($variant, $deactivating): void {
+            if ($deactivating) {
+                StockPresence::assertNone([$variant->id]);
+            }
+
+            $variant->save();
+        });
 
         return $variant;
     }

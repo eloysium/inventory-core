@@ -34,4 +34,14 @@ class InvalidProduct extends InventoryException
         return self::make("SKU [{$sku}] is already in use.", ["sku" => $sku]);
     }
 
+
+    public static function unknownVariant(string $ref): self
+    {
+        return self::make("No variant matches [{$ref}].", ['variant' => $ref]);
+    }
+
+    public static function hasStock(string $sku): self
+    {
+        return self::make("[{$sku}] still holds stock (in transit included); move or adjust it out before deactivating or archiving.", ['sku' => $sku]);
+    }
 }

@@ -4,6 +4,8 @@ namespace Eloysium\Inventory\Actions\Catalog;
 
 use Eloysium\Inventory\Exceptions\UnknownAttribute;
 use Eloysium\Inventory\Models\Product;
+use Eloysium\Inventory\Support\StockPresence;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Updates descriptive attributes. type, tracking_type and base_unit_id are
@@ -32,7 +34,15 @@ final class UpdateProduct
             $product->setCustomFields($customFields);
         }
 
-        $product->save();
+        $deactivating = $product->isDirty('is_active') && ! $product->is_active;
+
+        DB::transaction(function () use ($product, $deactivating): void {
+            if ($deactivating) {
+                StockPresence::assertNone($product->variants()->pluck('id')->map(fn ($id): int => (int) $id)->all());
+            }
+
+            $product->save();
+        });
 
         return $product;
     }
