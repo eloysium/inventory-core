@@ -53,9 +53,14 @@ return new class extends Migration
             $table->string('created_by', 64)->nullable();
             $table->timestamp('created_at')->nullable();
 
+            // Reporting (spec §8.6): stock card per variant, as-of and period
+            // queries per location, and summaries by movement type.
             $table->index(['variant_id', 'occurred_at']);
-            $table->index('from_location_id');
-            $table->index('to_location_id');
+            $table->index(['from_location_id', 'occurred_at']);
+            $table->index(['to_location_id', 'occurred_at']);
+            $table->index(['type', 'occurred_at']);
+            // Stock counts: on hand as of a movement id mark.
+            $table->index(['variant_id', 'id']);
         });
 
         Schema::create(Inventory::table('stock_levels'), function (Blueprint $table) {

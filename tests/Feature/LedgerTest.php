@@ -5,20 +5,24 @@ use Eloysium\Inventory\Actions\Catalog\ArchiveProduct;
 use Eloysium\Inventory\Actions\Catalog\ChangeTrackingType;
 use Eloysium\Inventory\Actions\Catalog\UpdateLocation;
 use Eloysium\Inventory\Actions\Stock\ScrapStock;
+use Eloysium\Inventory\Contracts\MovementGuard;
 use Eloysium\Inventory\Data\PostingOptions;
 use Eloysium\Inventory\Data\StockMoveData;
 use Eloysium\Inventory\Enums\LocationType;
 use Eloysium\Inventory\Enums\LocationUsage;
+use Eloysium\Inventory\Enums\MovementType;
 use Eloysium\Inventory\Enums\ProductType;
 use Eloysium\Inventory\Enums\TrackingType;
 use Eloysium\Inventory\Events\StockMoved;
 use Eloysium\Inventory\Exceptions\IdempotencyKeyConflict;
 use Eloysium\Inventory\Exceptions\ImmutableRecord;
 use Eloysium\Inventory\Exceptions\InsufficientStock;
+use Eloysium\Inventory\Exceptions\InvalidConfiguration;
 use Eloysium\Inventory\Exceptions\InvalidLocation;
 use Eloysium\Inventory\Exceptions\InvalidMovement;
 use Eloysium\Inventory\Exceptions\InvalidQuantity;
 use Eloysium\Inventory\Exceptions\TrackingTypeLocked;
+use Eloysium\Inventory\Ledger\MovementBatch;
 use Eloysium\Inventory\Models\Location;
 use Eloysium\Inventory\Models\StockMovement;
 use Eloysium\Inventory\Models\StockMovementBatch;
@@ -156,6 +160,31 @@ it('rechecks the destination under lock, so a stale location cannot receive', fu
 
     expect(fn () => Stock::receive($this->variant, $stale, 1, '1'))->toThrow(InvalidMovement::class);
     expect(StockMovement::query()->count())->toBe(0);
+});
+
+it('lets tagged movement guards veto a posting', function () {
+    app()->bind('test.guard', fn () => new class implements MovementGuard
+    {
+        public function check(MovementBatch $batch): void
+        {
+            if ($batch->type === MovementType::Issue) {
+                throw InvalidMovement::emptyBatch();
+            }
+        }
+    });
+    app()->tag(['test.guard'], MovementGuard::TAG);
+
+    Stock::receive($this->variant, $this->binA, 5, '1');
+
+    expect(fn () => Stock::issue($this->variant, $this->binA, 1))->toThrow(InvalidMovement::class);
+    expect(StockMovement::query()->count())->toBe(1);
+});
+
+it('refuses a tagged guard that does not implement the contract', function () {
+    app()->bind('test.bad_guard', fn () => new stdClass);
+    app()->tag(['test.bad_guard'], MovementGuard::TAG);
+
+    expect(fn () => Stock::receive($this->variant, $this->binA, 1, '1'))->toThrow(InvalidConfiguration::class);
 });
 
 it('locks the tracking type once stock has moved', function () {

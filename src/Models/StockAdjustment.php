@@ -6,6 +6,7 @@ use Eloysium\Inventory\Concerns\HasCustomFields;
 use Eloysium\Inventory\Concerns\HasPublicUlid;
 use Eloysium\Inventory\Contracts\StockDocument;
 use Eloysium\Inventory\Enums\DocumentStatus;
+use Eloysium\Inventory\Exceptions\DocumentStateInvalid;
 use Eloysium\Inventory\Inventory;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -63,6 +64,13 @@ class StockAdjustment extends InventoryModel implements StockDocument
     public function batch(): BelongsTo
     {
         return $this->belongsTo(Inventory::model('stock_movement_batch', StockMovementBatch::class), 'batch_id');
+    }
+
+    public function assertReversible(StockMovementBatch $batch): void
+    {
+        if ($this->status !== DocumentStatus::Posted) {
+            throw DocumentStateInvalid::expected($this->number, 'posted', $this->status->value);
+        }
     }
 
     public function markReversed(StockMovementBatch $original, StockMovementBatch $reversal): void

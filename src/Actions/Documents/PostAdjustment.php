@@ -10,14 +10,12 @@ use Eloysium\Inventory\Enums\LocationUsage;
 use Eloysium\Inventory\Enums\MovementType;
 use Eloysium\Inventory\Events\AdjustmentPosted;
 use Eloysium\Inventory\Exceptions\DocumentStateInvalid;
-use Eloysium\Inventory\Exceptions\IdempotencyKeyConflict;
 use Eloysium\Inventory\Inventory;
 use Eloysium\Inventory\Ledger\MovementBatch;
 use Eloysium\Inventory\Ledger\PlannedMovement;
 use Eloysium\Inventory\Ledger\StockLedger;
 use Eloysium\Inventory\Models\Location;
 use Eloysium\Inventory\Models\StockAdjustment;
-use Eloysium\Inventory\Models\StockMovementBatch;
 use Eloysium\Inventory\Support\Quantity;
 use Illuminate\Support\Facades\DB;
 
@@ -69,25 +67,7 @@ final class PostAdjustment
      */
     public function replays(StockAdjustment $adjustment, PostingOptions $options): bool
     {
-        $key = $options->idempotencyKey;
-
-        if ($key === null || $adjustment->batch_id === null) {
-            return false;
-        }
-
-        // Locking read: under REPEATABLE READ a plain read could miss a batch committed after our snapshot.
-        $batch = Inventory::model('stock_movement_batch', StockMovementBatch::class)::query()
-            ->whereKey($adjustment->batch_id)->sharedLock()->first();
-
-        if ($batch === null || $batch->idempotency_key !== $key) {
-            return false;
-        }
-
-        if ($batch->payload_hash !== $this->batchFor($adjustment, $options)->payloadHash()) {
-            throw IdempotencyKeyConflict::forKey($key);
-        }
-
-        return true;
+        return Replay::matches($adjustment->batch_id, $options, fn () => $this->batchFor($adjustment, $options));
     }
 
     private function batchFor(StockAdjustment $adjustment, PostingOptions $options): MovementBatch
@@ -107,6 +87,7 @@ final class PostAdjustment
                 to: $adding ? $location : $virtual,
                 quantity: $adding ? $delta : $delta->negated(),
                 unitCost: $adding && $line->unit_cost !== null ? BigDecimal::of($line->unit_cost) : null,
+                source: $line,
             );
         }
 

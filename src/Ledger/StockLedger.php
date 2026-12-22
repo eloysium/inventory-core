@@ -6,10 +6,12 @@ use Brick\Math\BigDecimal;
 use Carbon\CarbonImmutable;
 use Eloysium\Inventory\Contracts\CostingMethod;
 use Eloysium\Inventory\Contracts\CurrentUserResolver;
+use Eloysium\Inventory\Contracts\MovementGuard;
 use Eloysium\Inventory\Enums\LocationUsage;
 use Eloysium\Inventory\Enums\TrackingType;
 use Eloysium\Inventory\Events\StockMoved;
 use Eloysium\Inventory\Exceptions\IdempotencyKeyConflict;
+use Eloysium\Inventory\Exceptions\InvalidConfiguration;
 use Eloysium\Inventory\Exceptions\InsufficientAvailableStock;
 use Eloysium\Inventory\Exceptions\InsufficientStock;
 use Eloysium\Inventory\Exceptions\InvalidMovement;
@@ -20,6 +22,7 @@ use Eloysium\Inventory\Models\StockMovement;
 use Eloysium\Inventory\Models\StockMovementBatch;
 use Eloysium\Inventory\Models\Variant;
 use Eloysium\Inventory\Support\Rounding;
+use Illuminate\Contracts\Container\Container;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 
@@ -33,6 +36,7 @@ final class StockLedger
     public function __construct(
         private readonly CostingMethod $costing,
         private readonly CurrentUserResolver $user,
+        private readonly Container $container,
     ) {}
 
     public function post(MovementBatch $batch): PostedBatch
@@ -70,6 +74,15 @@ final class StockLedger
             $this->validate($line);
         }
 
+        // Resolved per posting, so guards tagged after boot still apply.
+        foreach ($this->container->tagged(MovementGuard::TAG) as $guard) {
+            if (! $guard instanceof MovementGuard) {
+                throw InvalidConfiguration::invalidGuard($guard::class);
+            }
+
+            $guard->check($batch);
+        }
+
         $userId = $this->user->id();
         $userId = $userId === null ? null : (string) $userId;
         $options = $batch->options;
@@ -104,6 +117,7 @@ final class StockLedger
 
         foreach ($batch->lines as $i => $line) {
             $total = $totals[$i];
+            $source = $line->source ?? $options->source;
 
             $movements->push($movementModel::query()->create([
                 'batch_id' => $posted->id,
@@ -114,10 +128,10 @@ final class StockLedger
                 'quantity' => (string) $line->quantity,
                 'total_cost' => (string) $total,
                 'unit_cost' => (string) $total->dividedBy($line->quantity->toBigDecimal(), 6, Rounding::halfUp()),
-                'source_type' => $options->source?->getMorphClass(),
-                'source_id' => $options->source?->getKey(),
+                'source_type' => $source?->getMorphClass(),
+                'source_id' => $source?->getKey(),
                 'reverses_id' => $line->reversesId,
-                'reason' => $options->reason,
+                'reason' => $line->reason ?? $options->reason,
                 'notes' => $options->notes,
                 'meta' => $options->meta,
                 'occurred_at' => $occurredAt,

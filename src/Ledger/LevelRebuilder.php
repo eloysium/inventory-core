@@ -9,8 +9,7 @@ use Eloysium\Inventory\Models\Location;
 use Eloysium\Inventory\Models\StockLevel;
 use Eloysium\Inventory\Models\StockMovement;
 use Eloysium\Inventory\Models\Variant;
-use Eloysium\Inventory\Support\Quantity;
-use Eloysium\Inventory\Support\Rounding;
+use Eloysium\Inventory\Support\Decimals;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -101,18 +100,10 @@ final class LevelRebuilder
 
             foreach ($rows as $row) {
                 $key = $row->variant_id.':'.$row->location_id;
-                $balances[$key] = ($balances[$key] ?? BigDecimal::zero())->{$op}(self::decimal($row->total));
+                $balances[$key] = ($balances[$key] ?? BigDecimal::zero())->{$op}(Decimals::fromDatabase($row->total));
             }
         }
 
         return $balances;
-    }
-
-    /** SQLite returns decimal sums as floats; bring every driver to the ledger scale. */
-    private static function decimal(mixed $value): BigDecimal
-    {
-        $string = is_float($value) ? sprintf('%.6F', $value) : (string) $value;
-
-        return BigDecimal::of($string)->toScale(Quantity::SCALE, Rounding::halfUp());
     }
 }

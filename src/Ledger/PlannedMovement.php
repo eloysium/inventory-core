@@ -6,6 +6,7 @@ use Brick\Math\BigDecimal;
 use Eloysium\Inventory\Models\Location;
 use Eloysium\Inventory\Models\Variant;
 use Eloysium\Inventory\Support\Quantity;
+use Illuminate\Database\Eloquent\Model;
 
 /**
  * One line of a posting, before it is written.
@@ -15,6 +16,8 @@ final readonly class PlannedMovement
     /**
      * @param  BigDecimal|null  $unitCost  Cost per base unit for incoming stock (receipts, additions).
      * @param  BigDecimal|null  $presetTotalCost  Fixed total cost; reversals use the original line's cost.
+     * @param  Model|null  $source  The document line behind this movement; defaults to the batch source.
+     * @param  string|null  $reason  Reason code for this line; defaults to the batch reason.
      */
     public function __construct(
         public Variant $variant,
@@ -24,6 +27,8 @@ final readonly class PlannedMovement
         public ?BigDecimal $unitCost = null,
         public ?BigDecimal $presetTotalCost = null,
         public ?int $reversesId = null,
+        public ?Model $source = null,
+        public ?string $reason = null,
     ) {}
 
     public function isIncoming(): bool
@@ -51,6 +56,8 @@ final readonly class PlannedMovement
             'quantity' => (string) $this->quantity,
             'unit_cost' => $this->unitCost === null ? null : (string) $this->unitCost,
             'reverses' => $this->reversesId,
+            'source' => $this->source ? [$this->source->getMorphClass(), $this->source->getKey()] : null,
+            'reason' => $this->reason,
         ];
     }
 }

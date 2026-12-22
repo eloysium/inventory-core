@@ -130,3 +130,18 @@ it('rechecks the stored status before cancelling', function () {
     expect(fn () => app(CancelAdjustment::class)($stale))->toThrow(DocumentStateInvalid::class);
     expect($adj->fresh()->status)->toBe(DocumentStatus::Posted);
 });
+
+it('points each movement at its document line and the batch at the document', function () {
+    $adj = app(PostAdjustment::class)(draft($this));
+    $lines = $adj->lines()->orderBy('id')->get();
+    $movements = $adj->batch->movements()->orderBy('id')->get();
+
+    expect($adj->batch->source->is($adj))->toBeTrue()
+        ->and($movements[0]->source->is($lines[0]))->toBeTrue()
+        ->and($movements[1]->source->is($lines[1]))->toBeTrue();
+
+    $reversal = app(ReverseMovementBatch::class)($adj->batch);
+
+    expect($reversal->batch->source->is($adj))->toBeTrue()
+        ->and($reversal->movements->pluck('source_id')->all())->toBe($lines->pluck('id')->all());
+});

@@ -15,6 +15,7 @@ enum Ability: string
     case StockReverse = 'inventory.stock.reverse';
     case CountsManage = 'inventory.counts.manage';
     case ReservationsManage = 'inventory.reservations.manage';
+    case ReportsView = 'inventory.reports.view';
     case SettingsManage = 'inventory.settings.manage';
 
     /** @return list<string> */
