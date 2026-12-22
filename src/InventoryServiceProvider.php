@@ -6,9 +6,11 @@ use Eloysium\Inventory\Console\CheckIntegrityCommand;
 use Eloysium\Inventory\Console\InstallCommand;
 use Eloysium\Inventory\Console\RebuildLevelsCommand;
 use Eloysium\Inventory\Contracts\CostingMethod;
+use Eloysium\Inventory\Contracts\MovementGuard;
 use Eloysium\Inventory\Contracts\CurrentUserResolver;
 use Eloysium\Inventory\Contracts\NumberGenerator;
 use Eloysium\Inventory\Contracts\SkuGenerator;
+use Eloysium\Inventory\Guards\StockCountFreezeGuard;
 use Eloysium\Inventory\Costing\StandardCosting;
 use Eloysium\Inventory\Costing\WeightedAverageCosting;
 use Eloysium\Inventory\Exceptions\InvalidConfiguration;
@@ -28,6 +30,9 @@ class InventoryServiceProvider extends ServiceProvider
         $this->app->bindIf(NumberGenerator::class, SequenceNumberGenerator::class);
         $this->app->bindIf(CurrentUserResolver::class, AuthCurrentUserResolver::class);
         $this->app->bindIf(CostingMethod::class, fn ($app) => $app->make(self::costingClass()));
+
+        // Built-in movement guards (spec §9.2); projects tag their own the same way.
+        $this->app->tag([StockCountFreezeGuard::class], MovementGuard::TAG);
     }
 
     public function boot(): void

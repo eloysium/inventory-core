@@ -63,4 +63,14 @@ class InvalidLocation extends InventoryException
     {
         return self::make("System location for usage [{$usage}] is missing. Run inventory:install.", ["usage" => $usage]);
     }
+
+    public static function notInSubtree(string $fullCode, string $root): self
+    {
+        return self::make("Location [{$fullCode}] is not [{$root}] or below it.", ['location' => $fullCode, 'root' => $root]);
+    }
+
+    public static function unknown(string $ref): self
+    {
+        return self::make("No location matches [{$ref}].", ['location' => $ref]);
+    }
 }

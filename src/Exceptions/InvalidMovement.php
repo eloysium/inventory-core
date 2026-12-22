@@ -64,4 +64,9 @@ class InvalidMovement extends InventoryException
         return self::make("A posting needs at least one line.");
     }
 
+
+    public static function locationFrozen(string $location, string $count): self
+    {
+        return self::make("Location [{$location}] is frozen by stock count [{$count}] until counting ends.", ['location' => $location, 'count' => $count]);
+    }
 }
