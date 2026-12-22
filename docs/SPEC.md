@@ -49,7 +49,7 @@ Each client project installs one starter (one install per client, single-tenant)
 | PHP | `^8.3` |
 | Laravel | The latest two majors (`^12.0 \|\| ^13.0` at time of writing; confirm at scaffold time) |
 | Databases | MySQL 8+, PostgreSQL 14+, SQLite (tests only) |
-| Runtime deps | `illuminate/*` (support, database, events, console, validation, contracts), `brick/math` `>=0.14 <2.0` (Laravel 12 caps it below 0.15; its RoundingMode case names changed in 1.0, so code resolves them through `Support\Rounding`) |
+| Runtime deps | `laravel/framework` (the package uses application helpers such as `config()` and `event()`), `brick/math` `>=0.14 <2.0` (Laravel 12 caps it below 0.15; its RoundingMode case names changed in 1.0, so code resolves them through `Support\Rounding`) |
 | Dev deps | `orchestra/testbench`, `pestphp/pest`, `pestphp/pest-plugin-arch`, `larastan/larastan` |
 
 ---
@@ -235,7 +235,7 @@ The installer seeds these **system virtual locations** (no parent): `Suppliers`,
 | notes | text nullable | |
 | meta | json nullable | |
 | occurred_at | datetime | Business time (can be backdated per config). |
-| created_by | unsignedBigInteger nullable | User id; no FK, so core doesn't assume a users table. |
+| created_by | string(64) nullable | User id as a string (works for integer and UUID keys); no FK, so core doesn't assume a users table. |
 | created_at | timestamp | **No `updated_at`.** |
 
 Indexes: `(variant_id, occurred_at)`, `(from_location_id)`, `(to_location_id)`, `(source_type, source_id)`, `(lot_id)`, `(stock_unit_id)`.
@@ -336,16 +336,19 @@ StockLedger::post(MovementBatch $batch): PostedBatch
 ```
 
 Inside **one database transaction**, it:
-1. Inserts the `stock_movement_batches` row. If the idempotency key's unique index is violated, it rolls back, loads the existing batch and returns it when `payload_hash` matches, or throws `IdempotencyKeyConflict` when it doesn't. This handles concurrent duplicates without a race.
-2. Validates each line against the invariants (§5.3).
+1. Validates each line against the invariants (§5.3).
+2. Inserts the `stock_movement_batches` row, before any stock lock. A concurrent request with the same idempotency key blocks on the unique index; when the first commits, the second rolls back, loads the existing batch (with a shared-lock read) and returns it when `payload_hash` matches, or throws `IdempotencyKeyConflict` when it doesn't. This handles concurrent duplicates without a race, and a duplicate never fails a stock check the original passed.
 3. Acquires row locks (`SELECT … FOR UPDATE`) in this **fixed global order** to avoid deadlocks and lost updates:
    1. `variants` rows, ascending `id`. This protects `average_cost` and the variant's cross-location totals used by costing.
-   2. `stock_levels` rows, ascending `(variant_id, location_id, lot_key)`. Missing rows are upserted first, then locked.
-   3. `cost_layers` (FIFO only), ascending `(received_at, id)` within each scope.
-   4. `stock_units` (serial only), ascending `id`.
-   5. `stock_reservations` being netted or fulfilled, ascending `id`.
+   2. `stock_levels` rows: every row of the locked variants, ascending `(variant_id, location_id, lot_key)`. Missing rows the batch needs are inserted (ignoring existing ones) **before** any `FOR UPDATE` on the table, then all are locked. Selecting first would take next-key gap locks, and two postings creating rows for different variants in the same gap would deadlock on their inserts; the shared locks the insert takes on existing rows cannot be contended, because the variant lock is already held. Locking every row makes the variant's on-hand total a current read (a plain `SELECT` would read the snapshot under MySQL REPEATABLE READ); it is summed in PHP because Postgres forbids `FOR UPDATE` with aggregates.
+   3. Projected destination `locations`, ascending `id`, with a **shared** lock (`FOR SHARE`), re-checking that each still accepts stock. `ArchiveLocation` locks the location `FOR UPDATE` before checking for stock, so an archive and a receipt into the same location serialize.
+   4. `cost_layers` (FIFO only), ascending `(received_at, id)` within each scope.
+   5. `stock_units` (serial only), ascending `id`.
+   6. `stock_reservations` being netted or fulfilled, ascending `id`.
 
-   Any code that locks these tables (reservations, counts, modules) must follow the same order.
+   Before calling `StockLedger`, Actions lock the rows they own in the order **source document, then movement batch** (e.g. `PostAdjustment` locks the adjustment; `ReverseMovementBatch` locks the source document, then the original batch).
+
+   Any code that locks these tables (reservations, counts, modules) must follow the same order. Several postings inside one caller transaction can still deadlock on index gaps, so callers that group postings should retry on deadlock (SQLSTATE 40001). When `StockLedger` owns the outermost transaction, it retries deadlocks and serialization failures (3 attempts); inside a caller's transaction they propagate to the caller.
 4. Calls `CostingMethod` to compute `total_cost` for each line (§6).
 5. Inserts the `stock_movements` rows.
 6. Applies the deltas to `stock_levels`, and updates `stock_units.location_id/status` for serial items.
@@ -388,10 +391,9 @@ Modules can register new types through `MovementTypeRegistry::register('producti
 
 ```php
 interface CostingMethod {
-    /** Returns the line's total cost (BigDecimal). Called under the locks of §5.1. */
-    public function costLine(MovementLine $line, LedgerContext $ctx): BigDecimal;
-    /** Updates layers/averages after the movement row exists. */
-    public function record(StockMovement $movement, LedgerContext $ctx): void;
+    /** Returns the line's total cost and updates averages/layers in the context.
+     *  Called under the locks of §5.1, in line order, before the line's quantity is applied. */
+    public function cost(PlannedMovement $line, LedgerContext $context): BigDecimal;
 }
 ```
 
