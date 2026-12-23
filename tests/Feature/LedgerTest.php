@@ -89,7 +89,7 @@ it('rejects products that cannot move', function (array $product) {
     'service' => [['type' => ProductType::Service]],
     'consumable' => [['type' => ProductType::Consumable]],
     'inactive' => [['isActive' => false]],
-    'batch (lots arrive in M4)' => [['trackingType' => TrackingType::Batch]],
+    'batch without a lot' => [['trackingType' => TrackingType::Batch]],
     'serial (serials arrive in M4)' => [['trackingType' => TrackingType::Serial]],
 ])->throws(InvalidMovement::class);
 

@@ -9,6 +9,21 @@ return new class extends Migration
 {
     public function up(): void
     {
+        Schema::create(Inventory::table('lots'), function (Blueprint $table) {
+            $table->id();
+            $table->ulid('ulid')->unique();
+            $table->foreignId('variant_id')
+                ->constrained(Inventory::table('variants'))->restrictOnDelete();
+            $table->string('code', 64);
+            $table->date('manufactured_at')->nullable();
+            $table->date('expires_at')->nullable()->index();
+            $table->dateTime('expiry_notified_at')->nullable();
+            $table->json('custom_fields')->nullable();
+            $table->timestamps();
+
+            $table->unique(['variant_id', 'code']);
+        });
+
         Schema::create(Inventory::table('stock_movement_batches'), function (Blueprint $table) {
             $table->id();
             $table->ulid('ulid')->unique();
@@ -37,8 +52,8 @@ return new class extends Migration
             $table->foreignId('to_location_id')
                 ->constrained(Inventory::table('locations'))->restrictOnDelete();
             $table->decimal('quantity', 20, 6);
-            // Lots and serial units arrive in M4; their foreign keys are added then.
-            $table->unsignedBigInteger('lot_id')->nullable()->index();
+            $table->foreignId('lot_id')->nullable()->index()
+                ->constrained(Inventory::table('lots'))->restrictOnDelete();
             $table->unsignedBigInteger('stock_unit_id')->nullable()->index();
             $table->decimal('total_cost', 24, 6);
             $table->decimal('unit_cost', 20, 6);
@@ -69,7 +84,8 @@ return new class extends Migration
                 ->constrained(Inventory::table('variants'))->restrictOnDelete();
             $table->foreignId('location_id')
                 ->constrained(Inventory::table('locations'))->restrictOnDelete();
-            $table->unsignedBigInteger('lot_id')->nullable();
+            $table->foreignId('lot_id')->nullable()->index()
+                ->constrained(Inventory::table('lots'))->restrictOnDelete();
             // lot_id ?? 0, set by the application, so the unique key works with "no lot".
             $table->unsignedBigInteger('lot_key')->default(0);
             $table->decimal('on_hand', 20, 6)->default(0);
@@ -106,6 +122,8 @@ return new class extends Migration
                 ->constrained(Inventory::table('stock_adjustments'))->cascadeOnDelete();
             $table->foreignId('variant_id')
                 ->constrained(Inventory::table('variants'))->restrictOnDelete();
+            $table->foreignId('lot_id')->nullable()
+                ->constrained(Inventory::table('lots'))->restrictOnDelete();
             $table->decimal('quantity_delta', 20, 6);
             $table->decimal('unit_cost', 20, 6)->nullable();
             $table->timestamps();
@@ -119,5 +137,6 @@ return new class extends Migration
         Schema::dropIfExists(Inventory::table('stock_levels'));
         Schema::dropIfExists(Inventory::table('stock_movements'));
         Schema::dropIfExists(Inventory::table('stock_movement_batches'));
+        Schema::dropIfExists(Inventory::table('lots'));
     }
 };

@@ -19,7 +19,7 @@ use Illuminate\Support\Facades\DB;
 final class LevelRebuilder
 {
     /**
-     * @return list<array{variant_id: int, location_id: int, ledger: string, level: string}>
+     * @return list<array{variant_id: int, location_id: int, lot_id: int|null, ledger: string, level: string}>
      */
     public function drift(?int $variantId = null): array
     {
@@ -27,12 +27,11 @@ final class LevelRebuilder
         $actual = [];
 
         $levels = Inventory::model('stock_level', StockLevel::class)::query()
-            ->where('lot_key', 0)
             ->when($variantId, fn ($q) => $q->where('variant_id', $variantId))
-            ->get(['variant_id', 'location_id', 'on_hand']);
+            ->get(['variant_id', 'location_id', 'lot_key', 'on_hand']);
 
         foreach ($levels as $level) {
-            $actual[$level->variant_id.':'.$level->location_id] = BigDecimal::of($level->on_hand);
+            $actual[LedgerContext::key($level->variant_id, $level->location_id, $level->lot_key)] = BigDecimal::of($level->on_hand);
         }
 
         $drift = [];
@@ -42,8 +41,8 @@ final class LevelRebuilder
             $level = $actual[$key] ?? BigDecimal::zero();
 
             if (! $ledger->isEqualTo($level)) {
-                [$v, $l] = array_map('intval', explode(':', (string) $key));
-                $drift[] = ['variant_id' => $v, 'location_id' => $l, 'ledger' => (string) $ledger, 'level' => (string) $level];
+                [$v, $l, $lot] = array_map('intval', explode(':', (string) $key));
+                $drift[] = ['variant_id' => $v, 'location_id' => $l, 'lot_id' => $lot === 0 ? null : $lot, 'ledger' => (string) $ledger, 'level' => (string) $level];
             }
         }
 
@@ -71,8 +70,8 @@ final class LevelRebuilder
 
             foreach ($drift as $row) {
                 $model::query()->updateOrCreate(
-                    ['variant_id' => $row['variant_id'], 'location_id' => $row['location_id'], 'lot_key' => 0],
-                    ['on_hand' => $row['ledger']],
+                    ['variant_id' => $row['variant_id'], 'location_id' => $row['location_id'], 'lot_key' => $row['lot_id'] ?? 0],
+                    ['lot_id' => $row['lot_id'], 'on_hand' => $row['ledger']],
                 );
             }
 
@@ -94,12 +93,12 @@ final class LevelRebuilder
             $rows = $movements::query()
                 ->when($variantId, fn ($q) => $q->where('variant_id', $variantId))
                 ->whereIn($column, $projected)
-                ->groupBy('variant_id', $column)
-                ->selectRaw("variant_id, {$column} as location_id, sum(quantity) as total")
+                ->groupBy('variant_id', $column, 'lot_id')
+                ->selectRaw("variant_id, {$column} as location_id, lot_id, sum(quantity) as total")
                 ->toBase()->get();
 
             foreach ($rows as $row) {
-                $key = $row->variant_id.':'.$row->location_id;
+                $key = LedgerContext::key((int) $row->variant_id, (int) $row->location_id, (int) $row->lot_id);
                 $balances[$key] = ($balances[$key] ?? BigDecimal::zero())->{$op}(Decimals::fromDatabase($row->total));
             }
         }

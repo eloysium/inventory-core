@@ -41,8 +41,8 @@ return new class extends Migration
                 ->constrained(Inventory::table('stock_transfers'))->cascadeOnDelete();
             $table->foreignId('variant_id')
                 ->constrained(Inventory::table('variants'))->restrictOnDelete();
-            // Lots and serial units arrive in M4.
-            $table->unsignedBigInteger('lot_id')->nullable();
+            $table->foreignId('lot_id')->nullable()
+                ->constrained(Inventory::table('lots'))->restrictOnDelete();
             $table->unsignedBigInteger('stock_unit_id')->nullable();
             $table->decimal('quantity', 20, 6);
             $table->decimal('quantity_received', 20, 6)->default(0);

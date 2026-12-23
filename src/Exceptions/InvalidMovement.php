@@ -24,6 +24,11 @@ class InvalidMovement extends InventoryException
         return self::make("[{$sku}] is serial-tracked; every movement needs a serial unit.", ["sku" => $sku]);
     }
 
+    public static function trackingTypeChanged(string $sku): self
+    {
+        return self::make("The tracking type of [{$sku}] changed in the meantime; reload the product and try again.", ['sku' => $sku]);
+    }
+
     public static function sameLocation(): self
     {
         return self::make("A movement must go between two different locations.");

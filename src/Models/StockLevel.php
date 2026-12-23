@@ -19,6 +19,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string $reserved
  * @property string|null $average_cost
  * @property-read Variant $variant
+ * @property-read Lot|null $lot
  * @property-read Location $location
  */
 class StockLevel extends InventoryModel
@@ -52,5 +53,11 @@ class StockLevel extends InventoryModel
     public function location(): BelongsTo
     {
         return $this->belongsTo(Inventory::model('location', Location::class), 'location_id');
+    }
+
+    /** @return BelongsTo<Lot, $this> */
+    public function lot(): BelongsTo
+    {
+        return $this->belongsTo(Inventory::model('lot', Lot::class), 'lot_id');
     }
 }

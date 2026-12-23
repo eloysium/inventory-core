@@ -77,7 +77,7 @@ final class PostAdjustment
         $lines = [];
 
         // Locking read, for the same reason as the batch lookup in replays().
-        foreach ($adjustment->lines()->with('variant.product.baseUnit')->orderBy('id')->sharedLock()->get() as $line) {
+        foreach ($adjustment->lines()->with(['variant.product.baseUnit', 'lot'])->orderBy('id')->sharedLock()->get() as $line) {
             $delta = Quantity::of($line->quantity_delta);
             $adding = $delta->isPositive();
 
@@ -88,6 +88,7 @@ final class PostAdjustment
                 quantity: $adding ? $delta : $delta->negated(),
                 unitCost: $adding && $line->unit_cost !== null ? BigDecimal::of($line->unit_cost) : null,
                 source: $line,
+                lot: $line->lot,
             );
         }
 

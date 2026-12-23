@@ -4,6 +4,7 @@ namespace Eloysium\Inventory\Ledger;
 
 use Brick\Math\BigDecimal;
 use Eloysium\Inventory\Models\Location;
+use Eloysium\Inventory\Models\Lot;
 use Eloysium\Inventory\Models\Variant;
 use Eloysium\Inventory\Support\Quantity;
 use Illuminate\Database\Eloquent\Model;
@@ -18,6 +19,7 @@ final readonly class PlannedMovement
      * @param  BigDecimal|null  $presetTotalCost  Fixed total cost; reversals use the original line's cost.
      * @param  Model|null  $source  The document line behind this movement; defaults to the batch source.
      * @param  string|null  $reason  Reason code for this line; defaults to the batch reason.
+     * @param  Lot|null  $lot  Required for batch-tracked variants, null for all others.
      */
     public function __construct(
         public Variant $variant,
@@ -29,7 +31,14 @@ final readonly class PlannedMovement
         public ?int $reversesId = null,
         public ?Model $source = null,
         public ?string $reason = null,
+        public ?Lot $lot = null,
     ) {}
+
+    /** stock_levels.lot_key of the balances this line touches. */
+    public function lotKey(): int
+    {
+        return $this->lot === null ? 0 : $this->lot->id;
+    }
 
     public function isIncoming(): bool
     {
@@ -58,6 +67,6 @@ final readonly class PlannedMovement
             'reverses' => $this->reversesId,
             'source' => $this->source ? [$this->source->getMorphClass(), $this->source->getKey()] : null,
             'reason' => $this->reason,
-        ];
+        ] + ($this->lot === null ? [] : ['lot' => $this->lot->id]);
     }
 }

@@ -1,5 +1,7 @@
 <?php
 
+use Eloysium\Inventory\Actions\Catalog\ChangeTrackingType;
+use Eloysium\Inventory\Actions\Catalog\UpdateLot;
 use Eloysium\Inventory\Actions\Documents\CreateAdjustment;
 use Eloysium\Inventory\Actions\Documents\CreateStockCount;
 use Eloysium\Inventory\Actions\Documents\CreateTransfer;
@@ -22,6 +24,7 @@ use Eloysium\Inventory\Database\Seeders\SystemLocationsSeeder;
 use Eloysium\Inventory\Database\Seeders\UnitsSeeder;
 use Eloysium\Inventory\Enums\LocationUsage;
 use Eloysium\Inventory\Enums\MovementType;
+use Eloysium\Inventory\Enums\TrackingType;
 use Eloysium\Inventory\Enums\TransferResolution;
 use Eloysium\Inventory\Exceptions\InsufficientStock;
 use Eloysium\Inventory\Exceptions\InvalidMovement;
@@ -29,8 +32,11 @@ use Eloysium\Inventory\Ledger\MovementBatch;
 use Eloysium\Inventory\Ledger\PlannedMovement;
 use Eloysium\Inventory\Ledger\StockLedger;
 use Eloysium\Inventory\Models\Location;
+use Eloysium\Inventory\Models\Lot;
+use Eloysium\Inventory\Models\Product;
 use Eloysium\Inventory\Models\StockAdjustmentLine;
 use Eloysium\Inventory\Models\StockCountLine;
+use Eloysium\Inventory\Models\StockLevel;
 use Eloysium\Inventory\Models\StockMovement;
 use Eloysium\Inventory\Models\StockTransferLine;
 use Eloysium\Inventory\Models\Variant;
@@ -422,4 +428,54 @@ it('refuses an adjustment in a frozen location while an unlisted variant is bein
     );
 
     expect($recorded)->toBe('ok')->and($adjusted)->toStartWith('refused: ')->toContain('frozen');
+});
+
+it('creates a lot once when two receipts bring it in together', function () {
+    $variant = Stock::batchVariant();
+    $wh = Stock::location('WH1');
+    $receive = fn () => Stock::receive($variant, $wh, 1, '1', lot: 'NEW');
+
+    expect(interleave($receive, Lot::class, 'created', $receive))->toBe(['ok', 'ok'])
+        ->and(Lot::query()->count())->toBe(1)
+        ->and(Stock::onHand($variant, $wh, lot: 'NEW'))->toBe('2.000000');
+});
+
+it('replays a duplicate receipt that would create the same lot', function () {
+    $variant = Stock::batchVariant();
+    $wh = Stock::location('WH1');
+    $receive = fn () => Stock::receive($variant, $wh, 1, '1', new PostingOptions(idempotencyKey: 'grn'), 'NEW');
+
+    expect(interleave($receive, Lot::class, 'created', $receive))->toBe(['ok', 'ok'])
+        ->and(Stock::onHand($variant, $wh, lot: 'NEW'))->toBe('1.000000');
+});
+
+it('does not change the tracking type under a posting, or post under a change', function (string $firstIs) {
+    config(['inventory.features.lots' => true]);
+    $variant = Stock::variant();
+    $wh = Stock::location('WH1');
+    $change = fn () => app(ChangeTrackingType::class)($variant->product->fresh(), TrackingType::Batch);
+    $receive = fn () => Stock::receive($variant, $wh, 1, '1');
+
+    [$first, $second] = $firstIs === 'change'
+        ? interleave($change, Product::class, 'updated', $receive)
+        // Paused after the product recheck and before the movement exists.
+        : interleave($receive, StockLevel::class, 'retrieved', $change);
+
+    expect($first)->toBe('ok')
+        ->and($second)->toContain($firstIs === 'change' ? 'changed in the meantime' : 'TrackingTypeLocked');
+})->with(['change', 'receipt']);
+
+it('updates and issues a lot in one transaction while another issue runs', function () {
+    $variant = Stock::batchVariant();
+    $wh = Stock::location('WH1');
+    Stock::receive($variant, $wh, 5, '1', lot: 'A');
+    $lot = Lot::query()->sole();
+    $issue = fn () => Stock::issue($variant, $wh, 1, lot: $lot);
+
+    $results = interleave(function () use ($lot, $issue) {
+        app(UpdateLot::class)($lot, ['expires_at' => '2099-01-01']);
+        $issue();
+    }, Lot::class, 'updated', $issue);
+
+    expect($results)->toBe(['ok', 'ok'])->and(Stock::onHand($variant, $wh))->toBe('3.000000');
 });

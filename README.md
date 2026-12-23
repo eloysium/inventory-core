@@ -67,6 +67,16 @@ $product->defaultVariant->sku; // e.g. "SKU-00001"
 $warehouse = app(CreateLocation::class)(new LocationData('WH1', 'Main warehouse', LocationType::Warehouse));
 ```
 
+Batch-tracked products (enable `inventory.features.lots`) name a lot on every move. A receipt creates the lot if it's new:
+
+```php
+use Eloysium\Inventory\Actions\Stock\ReceiveStock;
+use Eloysium\Inventory\Data\LotData;
+use Eloysium\Inventory\Data\StockMoveData;
+
+app(ReceiveStock::class)(new StockMoveData($variant, $warehouse, 10, '2.50', lot: new LotData('L-001', expiresAt: '2027-06-30')));
+```
+
 Actions don't authorize. Check permissions in your controller or Filament resource; the ability names are in `Eloysium\Inventory\Enums\Ability`.
 
 ## Customizing

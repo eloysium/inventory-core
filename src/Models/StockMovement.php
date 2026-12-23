@@ -36,6 +36,7 @@ use Illuminate\Support\Carbon;
  * @property string|null $created_by
  * @property Carbon|null $created_at
  * @property-read Variant $variant
+ * @property-read Lot|null $lot
  * @property-read Location $fromLocation
  * @property-read Location $toLocation
  * @property-read StockMovementBatch $batch
@@ -97,5 +98,11 @@ class StockMovement extends InventoryModel
     public function reverses(): BelongsTo
     {
         return $this->belongsTo(Inventory::model('stock_movement', self::class), 'reverses_id');
+    }
+
+    /** @return BelongsTo<Lot, $this> */
+    public function lot(): BelongsTo
+    {
+        return $this->belongsTo(Inventory::model('lot', Lot::class), 'lot_id');
     }
 }

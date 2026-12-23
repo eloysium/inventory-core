@@ -22,5 +22,6 @@ final readonly class InTransitRow
         public string $received,
         public string $outstanding,
         public string $outstandingValue,
+        public ?string $lot = null,
     ) {}
 }

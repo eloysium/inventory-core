@@ -23,7 +23,7 @@ class CheckIntegrityCommand extends Command
         }
 
         $this->components->error(count($drift).' stock level(s) differ from the ledger. Run inventory:rebuild-levels to fix.');
-        $this->table(['Variant', 'Location', 'Ledger', 'Level'], array_map('array_values', $drift));
+        $this->table(['Variant', 'Location', 'Lot', 'Ledger', 'Level'], array_map('array_values', $drift));
 
         return self::FAILURE;
     }

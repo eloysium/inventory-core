@@ -10,6 +10,7 @@ use Eloysium\Inventory\Exceptions\DocumentStateInvalid;
 use Eloysium\Inventory\Exceptions\InvalidMovement;
 use Eloysium\Inventory\Inventory;
 use Eloysium\Inventory\Models\StockTransfer;
+use Eloysium\Inventory\Support\Lots;
 use Eloysium\Inventory\Support\Quantity;
 use Eloysium\Inventory\Support\Resolve;
 use Eloysium\Inventory\Support\VariantLocks;
@@ -54,6 +55,7 @@ final class CreateTransfer
 
                 $transfer->lines()->create([
                     'variant_id' => $variant->id,
+                    'lot_id' => Lots::for($variant, $line->lot)?->id,
                     'quantity' => (string) $quantity,
                 ]);
             }

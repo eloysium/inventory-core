@@ -14,7 +14,8 @@ use Eloysium\Inventory\Models\Location;
  * Global scope: one average per variant (variants.average_cost) over all
  * projected stock. Location scope: one average per stock level, and the
  * variant-wide average is still maintained (it seeds levels with no history
- * and values stock overall).
+ * and values stock overall). Levels are per lot, so batch products average per
+ * lot and location under location scope.
  */
 final class WeightedAverageCosting implements CostingMethod
 {
@@ -74,7 +75,7 @@ final class WeightedAverageCosting implements CostingMethod
         $variant = $context->variant($line->variant->id);
 
         if ($location !== null) {
-            $levelAverage = $context->level($variant->id, $location->id)->average_cost;
+            $levelAverage = $context->level($variant->id, $location->id, $line->lotKey())->average_cost;
 
             if ($levelAverage !== null) {
                 return BigDecimal::of($levelAverage);
@@ -87,7 +88,7 @@ final class WeightedAverageCosting implements CostingMethod
     private function quantity(LedgerContext $context, PlannedMovement $line, ?Location $location): BigDecimal
     {
         return $location !== null
-            ? BigDecimal::of($context->level($line->variant->id, $location->id)->on_hand)
+            ? BigDecimal::of($context->level($line->variant->id, $location->id, $line->lotKey())->on_hand)
             : $context->variantOnHand($line->variant->id);
     }
 
@@ -127,7 +128,7 @@ final class WeightedAverageCosting implements CostingMethod
     private function store(LedgerContext $context, PlannedMovement $line, ?Location $location, BigDecimal $average): void
     {
         if ($location !== null) {
-            $context->level($line->variant->id, $location->id)->average_cost = (string) $average;
+            $context->level($line->variant->id, $location->id, $line->lotKey())->average_cost = (string) $average;
 
             return;
         }

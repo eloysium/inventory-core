@@ -8,6 +8,7 @@ use Eloysium\Inventory\Contracts\CostingMethod;
 use Eloysium\Inventory\Contracts\CurrentUserResolver;
 use Eloysium\Inventory\Contracts\MovementGuard;
 use Eloysium\Inventory\Enums\LocationUsage;
+use Eloysium\Inventory\Enums\MovementType;
 use Eloysium\Inventory\Enums\TrackingType;
 use Eloysium\Inventory\Events\StockMoved;
 use Eloysium\Inventory\Exceptions\IdempotencyKeyConflict;
@@ -15,12 +16,16 @@ use Eloysium\Inventory\Exceptions\InvalidConfiguration;
 use Eloysium\Inventory\Exceptions\InsufficientAvailableStock;
 use Eloysium\Inventory\Exceptions\InsufficientStock;
 use Eloysium\Inventory\Exceptions\InvalidMovement;
+use Eloysium\Inventory\Exceptions\LotExpired;
 use Eloysium\Inventory\Inventory;
 use Eloysium\Inventory\Models\Location;
+use Eloysium\Inventory\Models\Lot;
+use Eloysium\Inventory\Models\Product;
 use Eloysium\Inventory\Models\StockLevel;
 use Eloysium\Inventory\Models\StockMovement;
 use Eloysium\Inventory\Models\StockMovementBatch;
 use Eloysium\Inventory\Models\Variant;
+use Eloysium\Inventory\Support\Lots;
 use Eloysium\Inventory\Support\Rounding;
 use Illuminate\Contracts\Container\Container;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -104,6 +109,7 @@ final class StockLedger
         ]);
 
         $context = $this->lock($batch);
+        $this->assertNotExpired($batch, $occurredAt);
 
         foreach ($batch->lines as $line) {
             $totals[] = $this->costing->cost($line, $context);
@@ -125,6 +131,7 @@ final class StockLedger
                 'variant_id' => $line->variant->id,
                 'from_location_id' => $line->from->id,
                 'to_location_id' => $line->to->id,
+                'lot_id' => $line->lot?->id,
                 'quantity' => (string) $line->quantity,
                 'total_cost' => (string) $total,
                 'unit_cost' => (string) $total->dividedBy($line->quantity->toBigDecimal(), 6, Rounding::halfUp()),
@@ -164,12 +171,13 @@ final class StockLedger
             throw InvalidMovement::nonStockable($variant->sku);
         }
 
-        // Lots and serial units arrive in M4; until then such products cannot move.
-        match ($product->tracking_type) {
-            TrackingType::Batch => throw InvalidMovement::lotRequired($variant->sku),
-            TrackingType::Serial => throw InvalidMovement::serialRequired($variant->sku),
-            TrackingType::Quantity => null,
-        };
+        // Serial units arrive with M4 step 3; until then such products cannot move.
+        if ($product->tracking_type === TrackingType::Serial) {
+            throw InvalidMovement::serialRequired($variant->sku);
+        }
+
+        // Batch products need a lot of this variant; all others take none.
+        Lots::for($variant, $line->lot);
 
         $line->quantity->assertPositive()->assertPrecision($product->baseUnit->precision);
 
@@ -235,7 +243,7 @@ final class StockLedger
 
             foreach ([$line->from, $line->to] as $location) {
                 if ($location->usage->isProjected()) {
-                    $levelKeys[LedgerContext::key($line->variant->id, $location->id)] = [$line->variant->id, $location->id];
+                    $levelKeys[LedgerContext::key($line->variant->id, $location->id, $line->lotKey())] = [$line->variant->id, $location->id, $line->lotKey()];
                 }
             }
 
@@ -257,11 +265,39 @@ final class StockLedger
             }
         }
 
+        $this->recheckProducts($batch);
+
         [$levels, $variantOnHand] = $this->lockLevels($variantIds, array_values($levelKeys));
 
         $this->lockDestinations(array_keys($destinations));
 
         return new LedgerContext($variants, $levels, $variantOnHand);
+    }
+
+    /**
+     * The product may have been deactivated, or its tracking type changed,
+     * after the line's models were loaded. Both hold the variant locks we now
+     * have, so a locking read is final.
+     */
+    private function recheckProducts(MovementBatch $batch): void
+    {
+        $productIds = array_values(array_unique(array_map(fn (PlannedMovement $l) => $l->variant->product_id, $batch->lines)));
+        sort($productIds);
+
+        $products = Inventory::model('product', Product::class)::query()->withTrashed()
+            ->whereKey($productIds)->orderBy('id')->sharedLock()->get()->keyBy('id');
+
+        foreach ($batch->lines as $line) {
+            $product = $products[$line->variant->product_id] ?? null;
+
+            if ($product === null || $product->trashed() || ! $product->is_active) {
+                throw InvalidMovement::nonStockable($line->variant->sku);
+            }
+
+            if ($product->tracking_type !== $line->variant->product->tracking_type) {
+                throw InvalidMovement::trackingTypeChanged($line->variant->sku);
+            }
+        }
     }
 
     /**
@@ -282,7 +318,7 @@ final class StockLedger
      * holds projected locations, so every row counts.
      *
      * @param  list<int>  $variantIds
-     * @param  list<array{0: int, 1: int}>  $keys
+     * @param  list<array{0: int, 1: int, 2: int}>  $keys  Variant, location, lot key.
      * @return array{0: array<string, StockLevel>, 1: array<int, BigDecimal>}
      */
     private function lockLevels(array $variantIds, array $keys): array
@@ -293,7 +329,8 @@ final class StockLedger
         $levelModel::query()->insertOrIgnore(array_map(fn (array $k) => [
             'variant_id' => $k[0],
             'location_id' => $k[1],
-            'lot_key' => 0,
+            'lot_id' => $k[2] === 0 ? null : $k[2],
+            'lot_key' => $k[2],
             'on_hand' => '0',
             'reserved' => '0',
             'created_at' => $now,
@@ -309,8 +346,8 @@ final class StockLedger
             $onHand[$row->variant_id] = $onHand[$row->variant_id]->plus($row->on_hand);
         }
 
-        foreach ($keys as [$variantId, $locationId]) {
-            $key = LedgerContext::key($variantId, $locationId);
+        foreach ($keys as [$variantId, $locationId, $lotKey]) {
+            $key = LedgerContext::key($variantId, $locationId, $lotKey);
             $levels[$key] = $rows[$key];
         }
 
@@ -319,7 +356,7 @@ final class StockLedger
 
     /**
      * @param  list<int>  $variantIds
-     * @return array<string, StockLevel> Untracked (lot_key 0) rows by "variant:location"; lot rows are summed under their own key.
+     * @return array<string, StockLevel> By LedgerContext::key().
      */
     private function selectLevels(array $variantIds): array
     {
@@ -334,10 +371,7 @@ final class StockLedger
         $levels = [];
 
         foreach ($rows as $row) {
-            $key = $row->lot_key === 0
-                ? LedgerContext::key($row->variant_id, $row->location_id)
-                : LedgerContext::key($row->variant_id, $row->location_id).':'.$row->lot_key;
-            $levels[$key] = $row;
+            $levels[LedgerContext::key($row->variant_id, $row->location_id, $row->lot_key)] = $row;
         }
 
         return $levels;
@@ -363,6 +397,38 @@ final class StockLedger
 
         foreach ($fresh as $location) {
             $this->assertAccepts($location);
+        }
+    }
+
+    /**
+     * Invariant §5.3 #4: expired lots cannot be issued. Every other way out
+     * (scrap, adjustment, transfer, reversal) stays open, so expired stock can
+     * be cleared. Reads the lots again: the expiry date may have changed.
+     */
+    private function assertNotExpired(MovementBatch $batch, CarbonImmutable $occurredAt): void
+    {
+        if ($batch->type !== MovementType::Issue || config('inventory.lots.allow_expired_issue')) {
+            return;
+        }
+
+        $lotIds = [];
+
+        foreach ($batch->lines as $line) {
+            if ($line->lot !== null) {
+                $lotIds[$line->lot->id] = $line->variant->sku;
+            }
+        }
+
+        if ($lotIds === []) {
+            return;
+        }
+
+        $lots = Inventory::model('lot', Lot::class)::query()->whereKey(array_keys($lotIds))->orderBy('id')->sharedLock()->get();
+
+        foreach ($lots as $lot) {
+            if ($lot->isExpiredOn($occurredAt)) {
+                throw LotExpired::on($lot->code, $lotIds[$lot->id], (string) $lot->expires_at?->toDateString());
+            }
         }
     }
 

@@ -6,11 +6,14 @@ use Eloysium\Inventory\Enums\TrackingType;
 use Eloysium\Inventory\Exceptions\InvalidProduct;
 use Eloysium\Inventory\Exceptions\TrackingTypeLocked;
 use Eloysium\Inventory\Inventory;
+use Eloysium\Inventory\Models\Lot;
 use Eloysium\Inventory\Models\Product;
 use Eloysium\Inventory\Models\StockMovement;
+use Eloysium\Inventory\Support\VariantLocks;
+use Illuminate\Support\Facades\DB;
 
 /**
- * Allowed only while none of the product's variants has a stock movement.
+ * Allowed only while none of the product's variants has a stock movement or a lot.
  */
 final class ChangeTrackingType
 {
@@ -22,17 +25,24 @@ final class ChangeTrackingType
             throw InvalidProduct::featureDisabled($type->value, $feature);
         }
 
-        $movements = Inventory::model('stock_movement', StockMovement::class)::query()
-            ->whereIn('variant_id', $product->variants()->withTrashed()->select('id'))
-            ->exists();
+        return DB::transaction(function () use ($product, $type): Product {
+            $variantIds = $product->variants()->withTrashed()->pluck('id')->all();
 
-        if ($movements) {
-            throw TrackingTypeLocked::forProduct($product->name);
-        }
+            // Postings and CreateLot hold the variant locks and re-read the tracking type under
+            // them, so neither can slip in between these checks and the save. Locking reads:
+            // our snapshot may be older than what they committed while we waited.
+            VariantLocks::acquire($variantIds);
 
-        $product->tracking_type = $type;
-        $product->save();
+            foreach (['stock_movement' => StockMovement::class, 'lot' => Lot::class] as $key => $class) {
+                if (Inventory::model($key, $class)::query()->whereIn('variant_id', $variantIds)->sharedLock()->first(['id']) !== null) {
+                    throw TrackingTypeLocked::forProduct($product->name);
+                }
+            }
 
-        return $product;
+            $product->tracking_type = $type;
+            $product->save();
+
+            return $product;
+        });
     }
 }

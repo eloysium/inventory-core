@@ -9,9 +9,11 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property int $id
  * @property int $adjustment_id
  * @property int $variant_id
+ * @property int|null $lot_id
  * @property string $quantity_delta
  * @property string|null $unit_cost
  * @property-read Variant $variant
+ * @property-read Lot|null $lot
  */
 class StockAdjustmentLine extends InventoryModel
 {
@@ -34,5 +36,11 @@ class StockAdjustmentLine extends InventoryModel
     public function adjustment(): BelongsTo
     {
         return $this->belongsTo(Inventory::model('stock_adjustment', StockAdjustment::class), 'adjustment_id');
+    }
+
+    /** @return BelongsTo<Lot, $this> */
+    public function lot(): BelongsTo
+    {
+        return $this->belongsTo(Inventory::model('lot', Lot::class), 'lot_id');
     }
 }

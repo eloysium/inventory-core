@@ -18,7 +18,7 @@ final class LedgerContext
 
     /**
      * @param  array<int, Variant>  $variants  Locked variant rows by id.
-     * @param  array<string, StockLevel>  $levels  Locked level rows by key "variant:location".
+     * @param  array<string, StockLevel>  $levels  Locked level rows by key(), "variant:location:lot".
      * @param  array<int, BigDecimal>  $variantOnHand  Total on hand per variant across projected locations.
      */
     public function __construct(
@@ -31,9 +31,9 @@ final class LedgerContext
         }
     }
 
-    public static function key(int $variantId, int $locationId): string
+    public static function key(int $variantId, int $locationId, int $lotKey): string
     {
-        return $variantId.':'.$locationId;
+        return $variantId.':'.$locationId.':'.$lotKey;
     }
 
     public function variant(int $id): Variant
@@ -41,10 +41,10 @@ final class LedgerContext
         return $this->variants[$id] ?? throw new LogicException("Variant {$id} was not locked for this posting.");
     }
 
-    public function level(int $variantId, int $locationId): StockLevel
+    public function level(int $variantId, int $locationId, int $lotKey): StockLevel
     {
-        return $this->levels[self::key($variantId, $locationId)]
-            ?? throw new LogicException("Stock level {$variantId}:{$locationId} was not locked for this posting.");
+        return $this->levels[self::key($variantId, $locationId, $lotKey)]
+            ?? throw new LogicException("Stock level {$variantId}:{$locationId}:{$lotKey} was not locked for this posting.");
     }
 
     public function variantOnHand(int $variantId): BigDecimal
@@ -59,12 +59,12 @@ final class LedgerContext
         $variantId = $line->variant->id;
 
         if ($line->from->usage->isProjected()) {
-            $level = $this->level($variantId, $line->from->id);
+            $level = $this->level($variantId, $line->from->id, $line->lotKey());
             $level->on_hand = (string) BigDecimal::of($level->on_hand)->minus($qty);
         }
 
         if ($line->to->usage->isProjected()) {
-            $level = $this->level($variantId, $line->to->id);
+            $level = $this->level($variantId, $line->to->id, $line->lotKey());
             $level->on_hand = (string) BigDecimal::of($level->on_hand)->plus($qty);
         }
 
