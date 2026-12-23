@@ -14,9 +14,9 @@ The full design is in [docs/SPEC.md](docs/SPEC.md).
 | Milestone | Scope | State |
 |---|---|---|
 | M1 Foundation | Catalog, units, locations, custom fields, model overrides | Done |
-| M2 Ledger | Stock movements, levels, costing, adjustments | Next |
-| M3 Documents | Transfers, stock counts, opening stock | Planned |
-| M4 Tracking | Lots, serials, FIFO/standard costing | Planned |
+| M2 Ledger | Stock movements, levels, costing, adjustments | Done |
+| M3 Documents | Transfers, stock counts, opening stock, first reports | Done |
+| M4 Tracking | Lots, serials, FIFO/standard costing, expiry report | Next |
 | M5 Reservations + API | Reservations, queries, HTTP API | Planned |
 
 ## Requirements
