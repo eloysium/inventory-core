@@ -18,25 +18,28 @@ final class SequenceNumberGenerator implements NumberGenerator
         return DB::transaction(function () use ($key): string {
             $model = Inventory::model('sequence', Sequence::class);
 
-            // Lock first. Running INSERT IGNORE on every call would take a shared
-            // lock on the existing row in InnoDB, and two callers upgrading to
-            // exclusive locks would deadlock.
-            $sequence = $model::query()->where('key', $key)->lockForUpdate()->first();
-
-            if ($sequence === null) {
+            // Create a missing row BEFORE any FOR UPDATE. Locking a key that does
+            // not exist takes a gap lock in InnoDB, and two callers both holding
+            // it deadlock on their inserts. The check is a plain read, so it
+            // locks nothing; the common case goes straight to the row lock.
+            if (! $model::query()->where('key', $key)->exists()) {
                 $defaults = (array) config("inventory.numbering.{$key}", []);
 
-                $model::query()->insertOrIgnore([
+                // An upsert, not INSERT IGNORE: when another caller created the row
+                // first, this waits for an exclusive lock on it. INSERT IGNORE takes
+                // a shared one, and two waiters upgrading it below would deadlock.
+                // Only `key` is written, so an existing counter is left as it is.
+                // One rare deadlock remains: if the creating transaction rolls back
+                // while several callers wait here, all but one may have to retry.
+                $model::query()->upsert([
                     'key' => $key,
                     'prefix' => (string) ($defaults['prefix'] ?? ''),
                     'padding' => (int) ($defaults['padding'] ?? 6),
                     'next_value' => 1,
-                    'created_at' => now(),
-                    'updated_at' => now(),
-                ]);
-
-                $sequence = $model::query()->where('key', $key)->lockForUpdate()->firstOrFail();
+                ], ['key'], ['key']);
             }
+
+            $sequence = $model::query()->where('key', $key)->lockForUpdate()->firstOrFail();
 
             $value = $sequence->next_value;
             $sequence->next_value = $value + 1;

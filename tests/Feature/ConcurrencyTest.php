@@ -1,5 +1,6 @@
 <?php
 
+use Eloysium\Inventory\Contracts\NumberGenerator;
 use Eloysium\Inventory\Database\Seeders\SystemLocationsSeeder;
 use Eloysium\Inventory\Database\Seeders\UnitsSeeder;
 use Eloysium\Inventory\Data\PostingOptions;
@@ -205,5 +206,67 @@ it('creates level rows for different variants concurrently without deadlocks', f
 
     foreach ($variants as $variant) {
         expect(Stock::onHand($variant, $wh))->toBe('1.000000');
+    }
+});
+
+it('hands out numbers for a brand-new sequence concurrently without deadlocks', function () {
+    $rounds = 60;
+    $sides = [0, 1, 2]; // three: two waiters are needed to catch a shared-to-exclusive lock upgrade
+    $barrier = sys_get_temp_dir().'/inventory-barrier-'.getmypid().'-'.bin2hex(random_bytes(4));
+    mkdir($barrier);
+
+    // All processes meet before every round, then race to create the same key.
+    // The outer transaction disables retries: a deadlock would surface as an error.
+    $takeAll = function (int $side) use ($rounds, $sides, $barrier): string {
+        $numbers = [];
+
+        for ($i = 0; $i < $rounds; $i++) {
+            touch("{$barrier}/{$side}-{$i}");
+            $deadline = microtime(true) + 10;
+
+            foreach ($sides as $other) {
+                while (! file_exists("{$barrier}/{$other}-{$i}") && ! file_exists("{$barrier}/failed") && microtime(true) < $deadline) {
+                    usleep(100);
+                }
+            }
+
+            try {
+                $numbers[] = DB::transaction(fn () => app(NumberGenerator::class)->next("race-{$i}"));
+            } catch (Throwable $e) {
+                touch("{$barrier}/failed"); // the other sides stop waiting for this one
+
+                return 'error: '.$e::class.' '.$e->getMessage();
+            }
+        }
+
+        return implode(',', $numbers);
+    };
+
+    try {
+        $children = [forkChild(fn () => $takeAll(1)), forkChild(fn () => $takeAll(2))];
+
+        foreach ($children as $child) {
+            ($child['go'])();
+        }
+
+        $results = [$takeAll(0)];
+
+        foreach ($children as $child) {
+            $results[] = ($child['wait'])();
+        }
+    } finally {
+        array_map('unlink', glob("{$barrier}/*") ?: []);
+        @rmdir($barrier);
+    }
+
+    foreach ($results as $result) {
+        expect($result)->not->toContain('error');
+    }
+
+    $numbers = array_map(fn (string $result) => explode(',', $result), $results);
+
+    // Every round hands out 1, 2 and 3, one to each side.
+    for ($i = 0; $i < $rounds; $i++) {
+        expect(array_column($numbers, $i))->toEqualCanonicalizing(['000001', '000002', '000003']);
     }
 });
