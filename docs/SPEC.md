@@ -352,6 +352,7 @@ Inside **one database transaction**, it:
    1. `variants` rows, ascending `id`. This protects `average_cost` and the variant's cross-location totals used by costing.
    2. `stock_levels` rows: every row of the locked variants, ascending `(variant_id, location_id, lot_key)`. Missing rows the batch needs are inserted (ignoring existing ones) **before** any `FOR UPDATE` on the table, then all are locked. Selecting first would take next-key gap locks, and two postings creating rows for different variants in the same gap would deadlock on their inserts; the shared locks the insert takes on existing rows cannot be contended, because the variant lock is already held. Locking every row makes the variant's on-hand total a current read (a plain `SELECT` would read the snapshot under MySQL REPEATABLE READ); it is summed in PHP because Postgres forbids `FOR UPDATE` with aggregates.
    3. Projected destination `locations`, ascending `id`, with a **shared** lock (`FOR SHARE`), re-checking that each still accepts stock. `ArchiveLocation` locks the location `FOR UPDATE` before checking for stock, so an archive and a receipt into the same location serialize.
+      The variants' `products` are re-read with a shared lock right after the variants, because the tracking type or active flag may have changed; `ChangeTrackingType` and deactivation hold the variant locks. Issues of batch products then read their `lots` with a shared lock, ascending `id`, to check the current expiry date.
    4. `cost_layers` (FIFO only), ascending `(received_at, id)` within each scope. The variant lock already serializes all writers of a variant's layers, so this lock only provides a current read. To avoid gap deadlocks, a variant with no layer rows first gets an empty placeholder row, and the rows are locked through a `(variant_id, id)` index and sorted in PHP; new layers then always go in at the end of the variant's own range.
    5. `stock_units` (serial only), ascending `id`.
    6. `stock_reservations` being netted or fulfilled, ascending `id`.
@@ -458,7 +459,7 @@ Each Action is invokable, resolved from the container, and takes a readonly DTO.
 | `SetDefaultVariant` | |
 | `CreateVariant`, `UpdateVariant`, `ArchiveVariant` | |
 | `CreateLocation`, `UpdateLocation`, `MoveLocation`, `ArchiveLocation` | Maintains `full_code` for the whole subtree. Archiving needs all children archived first; the "no stock on hand" rule arrives with the ledger in M2. |
-| `CreateLot`, `UpdateLot` | |
+| `CreateLot`, `UpdateLot` | A receipt that names an existing lot with a different expiry or manufacturing date is refused. Changing `expires_at` clears `expiry_notified_at`. Dates are `Y-m-d` or full ISO 8601 timestamps; nothing looser. Retrying a request by the old code of a lot renamed since is a conflict; use its id. |
 | `RegisterStockUnits`, `UpdateStockUnit` | Bulk-creates serials, optionally with a receipt. |
 | **Stock** | |
 | `ReceiveStock` | Ad-hoc receipt with cost. Creates the lot or serials given by code when they don't exist yet; so does `ImportOpeningStock`. |
