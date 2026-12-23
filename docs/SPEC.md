@@ -1,6 +1,6 @@
 # inventory-core — Specification
 
-Status: **Draft v0.3** (reviewed, decisions resolved) · 2026-12-22
+Status: **Draft v0.4** (M4 design settled) · 2026-12-23
 
 `inventory-core` is a UI-agnostic Laravel package. It holds the inventory domain: catalog, locations, stock ledger, costing, reservations and the Actions that change stock. Two starter apps sit on top of it, each in its own repo:
 
@@ -187,7 +187,8 @@ The installer seeds these **system virtual locations** (no parent): `Suppliers`,
 | id, ulid | | |
 | variant_id | fk | |
 | code | string | Unique per variant. |
-| manufactured_at, expires_at | date nullable | |
+| manufactured_at, expires_at | date nullable | `expires_at` is indexed. A lot is usable through that date, inclusive. |
+| expiry_notified_at | datetime nullable | Set when `LotExpiringSoon` fired, so it fires once per lot. |
 | custom_fields | json nullable | |
 
 #### `stock_units`: when `features.serials` is enabled
@@ -196,10 +197,10 @@ The installer seeds these **system virtual locations** (no parent): `Suppliers`,
 | id, ulid | | |
 | variant_id | fk | |
 | serial_number | string | Unique per variant. |
-| lot_id | fk nullable | |
+| lot_id | fk nullable | Informational in v1: serial movements and levels carry no lot. |
 | location_id | fk nullable | Current location, kept in sync by the ledger. |
-| status | enum `in_stock, reserved, issued, in_transit, scrapped` | Kept in sync by the ledger and reservations. |
-| unit_cost | decimal(20,6) nullable | Actual cost of this unit. |
+| status | enum `registered, in_stock, reserved, in_transit, issued, scrapped, written_off` | Kept in sync by the ledger and reservations. The destination decides: internal → `in_stock`, transit → `in_transit`, customer or production → `issued`, scrap → `scrapped`, adjustment → `written_off`, supplier → `registered`. `registered` also means never received, or that the inbound movement was reversed. |
+| unit_cost | decimal(20,6) nullable | Actual cost of this unit, fixed when it is received (§6). |
 | custom_fields | json nullable | Assets module data such as warranty and purchase date. |
 
 #### `stock_movement_batches`: one row per posting
@@ -272,12 +273,18 @@ The `StockMovement` model throws on `update()`/`delete()`. The integrity check (
 | Column | Type | Notes |
 |---|---|---|
 | id | | |
-| variant_id, location_id?, lot_id? | | Layer scope is set by `costing.scope` (`global` or `location`). |
-| receipt_movement_id | fk → stock_movements | |
-| quantity_received, quantity_remaining | decimal(20,6) | `quantity_remaining` can go **negative** on the special negative layer (see §6). |
-| unit_cost | decimal(20,6) | |
-| is_negative | bool default false | Marks the negative layer: at most one per scope, settled by the next receipt. |
+| variant_id, location_id?, lot_id? | | The layer's scope: the variant, plus the lot for batch products, plus the location when `costing.scope = location`. |
+| receipt_movement_id | fk nullable → stock_movements | The movement that created the layer; null on seeded layers. |
+| quantity_received, quantity_remaining | decimal(20,6) | Never negative. |
+| cost_received, cost_remaining | decimal(24,6) | **Authoritative.** The last slice takes whatever cost remains, so 10.00 over 3 units adds up exactly. |
+| unit_cost | decimal(20,6) | Display only. |
 | received_at | datetime | |
+
+#### `cost_layer_consumptions`
+One row per slice a movement took from a layer: `layer_id, movement_id, quantity, cost`. Reversals use it to restore exactly what was taken.
+
+#### `cost_layer_seeds`
+The FIFO baseline, one row per scope: `seed_movement_id` (the newest movement when seeded), the quantity and cost seeded, and `last_movement_id` (the variant's newest movement posted under FIFO). `inventory:init-cost-layers` writes one for every variant with movements, even with no stock left; a variant's first FIFO posting writes an empty one.
 
 #### `reorder_rules`
 | Column | Type | Notes |
@@ -289,7 +296,7 @@ The `StockMovement` model throws on `update()`/`delete()`. The integrity check (
 #### `stock_adjustments` + `stock_adjustment_lines`
 A document holding one or more corrections. It moves through `draft → posted → reversed`, or `draft → cancelled`.
 - Header: `ulid, number, location_id, reason, notes, status, posted_at, posted_by, custom_fields`
-- Line: `variant_id, lot_id?, stock_unit_id?, quantity_delta (signed), unit_cost?`
+- Line: `variant_id, lot_id?, stock_unit_id?, quantity_delta (signed), unit_cost?`. A serial line is one unit, ±1.
 - Posting creates movements between the location and the virtual `Inventory Adjustment` location.
 
 #### `stock_transfers` + `stock_transfer_lines`
@@ -307,6 +314,8 @@ A stocktake or cycle count. States: `draft → counting → review → posted`.
 - `expected_quantity` is shown during review for information only.
 - Optional `freeze_location` blocks movements at the counted locations while the count is `counting` (enforced by a built-in `MovementGuard`).
 - Posting creates `count`-type movements for the differences only, using the same adjustment locations.
+- Batch products are counted per lot and serial products per unit, so a line is unique per (count, variant, location, lot, unit).
+- **A serial found where the system doesn't have it:** if its recorded location is inside the counted subtree, posting moves it there with an internal `count` movement, and its old location shows no loss. If its recorded location is outside the subtree (or in transit), the line is flagged and posting is refused until the unit is transferred. A unit recorded at a non-projected location (sold, scrapped, written off) or at none is a normal gain. Serial lines are compared with the unit's location as of the line's `as_of_movement_id`, like quantities; a unit that has moved since it was counted is left where it is.
 
 #### `custom_field_definitions`
 | Column | Type | Notes |
@@ -343,11 +352,13 @@ Inside **one database transaction**, it:
    1. `variants` rows, ascending `id`. This protects `average_cost` and the variant's cross-location totals used by costing.
    2. `stock_levels` rows: every row of the locked variants, ascending `(variant_id, location_id, lot_key)`. Missing rows the batch needs are inserted (ignoring existing ones) **before** any `FOR UPDATE` on the table, then all are locked. Selecting first would take next-key gap locks, and two postings creating rows for different variants in the same gap would deadlock on their inserts; the shared locks the insert takes on existing rows cannot be contended, because the variant lock is already held. Locking every row makes the variant's on-hand total a current read (a plain `SELECT` would read the snapshot under MySQL REPEATABLE READ); it is summed in PHP because Postgres forbids `FOR UPDATE` with aggregates.
    3. Projected destination `locations`, ascending `id`, with a **shared** lock (`FOR SHARE`), re-checking that each still accepts stock. `ArchiveLocation` locks the location `FOR UPDATE` before checking for stock, so an archive and a receipt into the same location serialize.
-   4. `cost_layers` (FIFO only), ascending `(received_at, id)` within each scope.
+   4. `cost_layers` (FIFO only), ascending `(received_at, id)` within each scope. The variant lock already serializes all writers of a variant's layers, so this lock only provides a current read. To avoid gap deadlocks, a variant with no layer rows first gets an empty placeholder row, and the rows are locked through a `(variant_id, id)` index and sorted in PHP; new layers then always go in at the end of the variant's own range.
    5. `stock_units` (serial only), ascending `id`.
    6. `stock_reservations` being netted or fulfilled, ascending `id`.
 
-   Before calling `StockLedger`, Actions lock the rows they own in the order **source document, then movement batch** (e.g. `PostAdjustment` locks the adjustment; `ReverseMovementBatch` locks the source document, then the original batch).
+   Before calling `StockLedger`, Actions lock the rows they own in the order **source document, then counts freezing the locations involved (shared), then movement batch** (e.g. `PostAdjustment` locks the adjustment; `ReverseMovementBatch` locks the source document, then the original batch).
+
+   Inserting a row that references a variant (a document line, lot or serial) takes a shared foreign key lock on that variant. An Action that inserts such rows first locks **all** the variants involved, ascending `id` (`Support\VariantLocks`), after locking any freezing counts (`StockCountFreezeGuard::lockFreezes`) and taking its document number. An Action that posts several batches in one transaction, such as `ReverseTransfer`, does the same for all of them up front; otherwise its insert order deadlocks with a posting.
 
    Any code that locks these tables (reservations, counts, modules) must follow the same order. Several postings inside one caller transaction can still deadlock on index gaps, so callers that group postings should retry on deadlock (SQLSTATE 40001). When `StockLedger` owns the outermost transaction, it retries deadlocks and serialization failures (3 attempts); inside a caller's transaction they propagate to the caller.
 4. Calls `CostingMethod` to compute `total_cost` for each line (§6).
@@ -374,14 +385,14 @@ Modules can register new types through `MovementTypeRegistry::register('producti
 1. `quantity > 0`, and `from_location_id ≠ to_location_id`.
 2. The variant's product is `stockable` and active (`consumable` and `service` products are rejected).
 3. Quantity precision does not exceed the base unit's `precision`.
-4. `batch` products need `lot_id`, and the lot belongs to the variant. Moving an expired lot out is blocked unless `lots.allow_expired_issue` is true.
-5. `serial` products need `stock_unit_id` and quantity = 1. The unit's current location must equal `from_location_id`. When the source is a virtual `supplier` or `adjustment` location, the unit's `location_id` must be null or a virtual location, so a unit already in stock can't be received twice. A unit with `status = reserved` can move only between internal locations (its reservation moves with it), or be issued through the reservation that holds it.
+4. `batch` products need `lot_id`, and the lot belongs to the variant. **Issuing** an expired lot is blocked unless `lots.allow_expired_issue` is true; the business date of `occurred_at` is compared with `expires_at`, inclusive. Scrap, adjustment, count, transfer and reversal stay allowed, so expired stock can always be cleared.
+5. `serial` products need `stock_unit_id` and quantity = 1. The unit's current location must equal `from_location_id`. When the source is a virtual `supplier` or `adjustment` location, the unit's `location_id` must be null or a non-projected location, so a unit already in stock can't be received twice. A unit with `status = reserved` can move only between internal locations (its reservation moves with it), or be issued through the reservation that holds it.
 6. **No negative stock**: after the move, `on_hand` at an internal source location must stay ≥ 0, unless `stock.allow_negative` is true. If `stock.enforce_available` is true, the move also may not reduce stock below `reserved − (quantity of reservations fulfilled by this same batch)`. Actions pass `reservationIds` so an issue is never blocked by its own reservation.
 7. A move must not **enter** a non-stockable or inactive internal location. Leaving an inactive location is allowed, so stock can be cleared out before archiving.
 8. Over the whole ledger, Σ(in) − Σ(out) per (variant, projected location, lot) equals `stock_levels.on_hand`. Projected locations are those with `internal` or `transit` usage. This is checked by `inventory:check-integrity`.
 
 ### 5.4 Reversals
-`ReverseMovementBatch(batchId, reason)` creates a new batch with `reverses_batch_id` set, holding mirrored `reversal` movements with `reverses_id` set. Each reversal line takes **the original line's `total_cost`**, not the current cost. Unique indexes on both columns guarantee one reversal per batch and per line. Reversal goes through the same invariants: reversing a receipt whose stock was already issued fails with `InsufficientStock`, unless negative stock is allowed. Reversing a document's batches sets the document's status to `reversed` (see each document's state machine for order). When the batch came from a document (`StockDocument`), `ReverseMovementBatch` locks the document first and calls `assertReversible()`, so a document can refuse single-batch reversal (transfers do). The original rows are never touched.
+`ReverseMovementBatch(batchId, reason)` creates a new batch with `reverses_batch_id` set, holding mirrored `reversal` movements with `reverses_id` set. Lines are reversed last to first, since a line may have used stock an earlier line brought in. Each reversal line takes **the original line's `total_cost`**, not the current cost (one exception for FIFO seeding, §6.1). Unique indexes on both columns guarantee one reversal per batch and per line. Reversal goes through the same invariants: reversing a receipt whose stock was already issued fails with `InsufficientStock`, unless negative stock is allowed. Reversing a document's batches sets the document's status to `reversed` (see each document's state machine for order). When the batch came from a document (`StockDocument`), `ReverseMovementBatch` locks the document first and calls `assertReversible()`, so a document can refuse single-batch reversal (transfers do). The original rows are never touched.
 
 ### 5.5 Backdating
 `occurred_at` defaults to now. With `stock.allow_backdating` enabled, it can be set to an earlier date, but never before `stock.lock_date` (a closing date for inventory periods). Balances stay correct because they are order-independent sums. Costing does not recompute retroactively in v1, so the docs must state that backdating affects quantities but not historical costs.
@@ -403,14 +414,25 @@ Every method classifies a line by location usage. **Incoming** means from a non-
 | Implementation | Behavior |
 |---|---|
 | `WeightedAverageCosting` **(default)** | Incoming: `new_avg = (old_qty·old_avg + in_total) / (old_qty + in_qty)`, where `old_qty` is the variant's total on hand across projected locations (or the location's on hand with location scope), read under lock. **If `old_qty ≤ 0`, then `new_avg = in_total / in_qty`**, which avoids division by zero and sign flips under negative stock. Outgoing: `total_cost = qty × avg`. Internal under global scope: costed at the average, with no change to it. Internal under location scope: outgoing at the source average, incoming at the destination. |
-| `FifoCosting` | Incoming creates a `cost_layer`, after first settling any negative layer in its scope (the difference goes to the next layer's cost as a correction, recorded in `meta`). Outgoing consumes the oldest layers, and `total_cost` is the exact sum of the slices consumed. **When layers run out** (only possible with `allow_negative`), the shortfall is costed at the most recent layer's `unit_cost` (or `standard_cost`, or 0) and booked on the scope's negative layer. Internal under global scope: layers untouched, cost = consumed-layer cost without consuming. Internal under location scope: consumes source layers and creates destination layers with the same costs and received dates. |
+| `FifoCosting` | Incoming creates a `cost_layer`. Outgoing consumes the oldest layers, and `total_cost` is the exact sum of the slices. Rules in §6.1. |
 | `StandardCosting` | `total_cost = qty × variants.standard_cost` for every line. |
-| (serial items) | When `stock_units.unit_cost` is set, it overrides the method for that unit. |
+| (serial items) | Specific identification under every method: the unit's cost is fixed when it is received (the given cost, else the method's) and used for each of its movements. Averages are adjusted by that cost. Serial units create no FIFO layers. |
 
-- **Scope:** `costing.scope = location` is supported by FIFO (layers carry `location_id`) and by weighted average (the average lives on `stock_levels.average_cost`). It is ignored by standard costing.
-- **Reversals** use the original line's `total_cost` (§5.4), then call `record()` so averages and layers are updated with that cost.
+- **Scope:** `costing.scope = location` is supported by FIFO (layers carry `location_id`) and by weighted average (the average lives on `stock_levels.average_cost`, so per lot for batch products). It is ignored by standard costing.
+- **Reversals** use the original line's `total_cost` (§5.4); the costing method updates its averages or layers with that cost.
 - **Rounding:** only `unit_cost` is ever rounded (display). `total_cost` and averages keep `cost_precision` decimals, and valuation always sums `total_cost`.
-- Select the method with `config('inventory.costing.method')`. Projects can bind their own. Changing the method only applies from the next movement onward.
+- Select the method with `config('inventory.costing.method')`. Projects can bind their own. Changing the method only applies from the next movement onward; switching to FIFO also needs `inventory:init-cost-layers`.
+
+### 6.1 FIFO rules
+- **Incoming stock without a cost** (uncosted receipts, count gains) takes the unit cost of the newest layer in its scope, else the variant's newest layer, else `standard_cost`. If there is none, the posting is refused and asks for a cost. An explicit cost of 0 is accepted.
+- **Transfers, location scope:** the source's layers are consumed and recreated at the destination with the same costs and received dates. The receive and resolve legs consume the layers their own ship movement created, never another transfer's. `InTransitReport` then values what is outstanding from those layers.
+- **Transfers, global scope:** layers are untouched. Shipping reads the cost without consuming, and receiving or returning carries it, so nothing is revalued in transit. A transit loss is outgoing and costs the layers it consumes. Totals per variant are exact; the ledger's value *per location* is not, so per-location value is quantity × the scope's layer cost.
+- **Reversing a movement** removes the layers it created and restores the slices it consumed to their original layers. If a layer it created was already partly consumed, the reversal is refused with `CostLayerConsumed`; correct the stock with an adjustment instead.
+- **Negative stock:** FIFO with `stock.allow_negative` is rejected as a configuration error in v0.1.
+- **Seeding:** `inventory:init-cost-layers` closes older layers and seeds one per scope at the ledger's value for that scope. If that is not positive it uses `standard_cost` (coming from standard) or the average; if those are zero too, it lists the variant and requires a cost. It never seeds zero silently.
+- **Movements older than the seed:** a transfer leg shipped before it consumes its scope oldest first. Reversing an older internal movement (location scope) consumes the location it leaves oldest first and recreates those layers where it returns; it is posted at that cost, the one exception to §5.4. Reversing an older outbound movement creates a layer at the original cost; reversing an older inbound one is refused.
+- FIFO refuses to post, naming the command, when a scope's layer quantity differs from on hand, or when the variant has movements newer than its `last_movement_id` (posted under another method).
+- **Integrity:** per scope, layer quantity = on hand. Per variant, layer cost − seeded cost = the ledger value of movements newer than the seed. For serial products, Σ `stock_units.unit_cost` in stock and in transit = the ledger value.
 
 ---
 
@@ -436,9 +458,10 @@ Each Action is invokable, resolved from the container, and takes a readonly DTO.
 | `SetDefaultVariant` | |
 | `CreateVariant`, `UpdateVariant`, `ArchiveVariant` | |
 | `CreateLocation`, `UpdateLocation`, `MoveLocation`, `ArchiveLocation` | Maintains `full_code` for the whole subtree. Archiving needs all children archived first; the "no stock on hand" rule arrives with the ledger in M2. |
-| `RegisterStockUnits` | Bulk-creates serials, optionally with a receipt. |
+| `CreateLot`, `UpdateLot` | |
+| `RegisterStockUnits`, `UpdateStockUnit` | Bulk-creates serials, optionally with a receipt. |
 | **Stock** | |
-| `ReceiveStock` | Ad-hoc receipt with cost. |
+| `ReceiveStock` | Ad-hoc receipt with cost. Creates the lot or serials given by code when they don't exist yet; so does `ImportOpeningStock`. |
 | `IssueStock` | Ad-hoc issue. |
 | `TransferStock` | Immediate internal move. |
 | `AdjustStock` | One-line quick adjustment that creates a posted adjustment document. |
@@ -480,7 +503,7 @@ Before-hooks for vetoing a post use the `MovementGuard` contract (§9.2), not ev
 ### 8.4 Exceptions
 Every exception extends `Eloysium\Inventory\Exceptions\InventoryException`. Each has a stable `errorCode()` string so UIs can translate it (`getCode()` is reserved by PHP):
 
-`InsufficientStock`, `InsufficientAvailableStock`, `LotRequired`, `LotExpired`, `SerialRequired`, `SerialNotAtLocation`, `SerialAlreadyExists`, `InvalidLocation`, `LocationNotStockable`, `InvalidQuantityPrecision`, `InvalidUnitConversion`, `TrackingTypeLocked`, `DocumentStateInvalid`, `MovementAlreadyReversed`, `BeforeLockDate`, `NonStockableProduct`, `IdempotencyKeyConflict`, `ReservationInvalid`.
+`InsufficientStock`, `InsufficientAvailableStock`, `LotRequired`, `LotExpired`, `CostLayerConsumed`, `SerialRequired`, `SerialNotAtLocation`, `SerialAlreadyExists`, `InvalidLocation`, `LocationNotStockable`, `InvalidQuantityPrecision`, `InvalidUnitConversion`, `TrackingTypeLocked`, `DocumentStateInvalid`, `MovementAlreadyReversed`, `BeforeLockDate`, `NonStockableProduct`, `IdempotencyKeyConflict`, `ReservationInvalid`.
 
 ### 8.5 HTTP API (optional, off by default)
 - `config('inventory.api.enabled')` registers routes under `config('inventory.api.prefix')` (default `api/inventory`) with configurable middleware (default `['api', 'auth:sanctum']`).
@@ -611,10 +634,11 @@ Actions do **not** authorize. Callers (controllers, Filament resources) authoriz
 |---|---|
 | `inventory:install` | Publish config, run migrations, seed system locations and base units. |
 | `inventory:rebuild-levels {--variant=}` | Recompute `stock_levels` and serial unit locations from the ledger. |
-| `inventory:check-integrity` | Compare the ledger with the projection and report drift (non-zero exit code if any). Meant for the scheduler. |
+| `inventory:check-integrity` | Compare the ledger with the projection (levels, lots, serial locations and status, FIFO layers) and report drift (non-zero exit code if any). Meant for the scheduler. |
+| `inventory:init-cost-layers` | Seed FIFO layers from stock on hand when switching to FIFO (§6.1). |
 | `inventory:expire-reservations` | §7 |
 | `inventory:check-reorder` | Re-evaluate reorder rules and fire events (backstop for missed events). |
-| `inventory:check-expiry` | Fire `LotExpiringSoon`. |
+| `inventory:check-expiry` | Fire `LotExpiringSoon`, once per lot, for lots with stock. |
 
 ---
 
@@ -696,5 +720,8 @@ inventory-core/
 6. **Table prefix**: `inv_` by default, configurable.
 7. **Backdated valuation**: not exact in v1. Quantities are always exact; costs follow posting order (see §5.5). Exact recalculation may come in a later version.
 8. **Reporting** (decided 2026-12-22): core ships the inventory reports in §8.6, including the aging report (R11); starters build their UI and exports. Sales and purchasing analytics belong to modules. Period-closing snapshots for faster as-of reports come after v0.1, when a project needs them.
+9. **FIFO reversal** (decided 2026-12-23): reversing an inbound movement whose layer was partly consumed is refused (§6.1).
+10. **Misplaced serials in a count** (decided 2026-12-23): posting moves the unit when both locations are in the counted subtree, and is refused otherwise (§4.3).
+11. **FIFO with negative stock** (decided 2026-12-23): not supported in v0.1 (§6.1).
 
 No open questions remain for v0.1.
