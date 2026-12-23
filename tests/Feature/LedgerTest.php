@@ -4,8 +4,13 @@ use Eloysium\Inventory\Actions\Catalog\ArchiveLocation;
 use Eloysium\Inventory\Actions\Catalog\ArchiveProduct;
 use Eloysium\Inventory\Actions\Catalog\ChangeTrackingType;
 use Eloysium\Inventory\Actions\Catalog\UpdateLocation;
+use Eloysium\Inventory\Actions\Documents\CreateAdjustment;
+use Eloysium\Inventory\Actions\Documents\PostAdjustment;
+use Eloysium\Inventory\Actions\Stock\ReverseMovementBatch;
 use Eloysium\Inventory\Actions\Stock\ScrapStock;
 use Eloysium\Inventory\Contracts\MovementGuard;
+use Eloysium\Inventory\Data\AdjustmentData;
+use Eloysium\Inventory\Data\AdjustmentLineData;
 use Eloysium\Inventory\Data\PostingOptions;
 use Eloysium\Inventory\Data\StockMoveData;
 use Eloysium\Inventory\Enums\LocationType;
@@ -202,4 +207,19 @@ it('keeps balances when locations are re-coded', function () {
 
     expect(Stock::onHand($this->variant, $this->wh->fresh(), descendants: true))->toBe('2.000000')
         ->and(StockMovementBatch::query()->count())->toBe(1);
+});
+
+it('reverses the lines of a batch last to first', function () {
+    $adjustment = app(CreateAdjustment::class)(new AdjustmentData($this->binA, [
+        new AdjustmentLineData($this->variant, 5, '2'),
+        new AdjustmentLineData($this->variant, -3),
+    ]));
+    app(PostAdjustment::class)($adjustment);
+    $batch = StockMovementBatch::query()->findOrFail($adjustment->batch_id);
+    $original = $batch->movements()->orderBy('id')->pluck('id')->all();
+
+    $reversal = app(ReverseMovementBatch::class)($batch);
+
+    expect($reversal->movements->pluck('reverses_id')->all())->toBe(array_reverse($original))
+        ->and(Stock::onHand($this->variant, $this->binA))->toBe('0.000000');
 });

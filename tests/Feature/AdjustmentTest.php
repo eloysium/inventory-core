@@ -143,5 +143,9 @@ it('points each movement at its document line and the batch at the document', fu
     $reversal = app(ReverseMovementBatch::class)($adj->batch);
 
     expect($reversal->batch->source->is($adj))->toBeTrue()
-        ->and($reversal->movements->pluck('source_id')->all())->toBe($lines->pluck('id')->all());
+        ->and($reversal->movements)->toHaveCount($movements->count());
+
+    foreach ($reversal->movements as $movement) {
+        expect($movement->source_id)->toBe($movements->firstWhere('id', $movement->reverses_id)->source_id);
+    }
 });

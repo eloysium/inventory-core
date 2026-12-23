@@ -12,6 +12,7 @@ use Eloysium\Inventory\Inventory;
 use Eloysium\Inventory\Models\StockAdjustment;
 use Eloysium\Inventory\Support\Quantity;
 use Eloysium\Inventory\Support\Resolve;
+use Eloysium\Inventory\Support\VariantLocks;
 use Illuminate\Support\Facades\DB;
 
 final class CreateAdjustment
@@ -37,6 +38,8 @@ final class CreateAdjustment
             ]);
             $adjustment->setCustomFields($data->customFields);
             $adjustment->save();
+
+            VariantLocks::acquire(array_map(fn ($line) => Resolve::variant($line->variant)->id, $data->lines));
 
             foreach ($data->lines as $line) {
                 $variant = Resolve::variant($line->variant);

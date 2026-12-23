@@ -12,6 +12,7 @@ use Eloysium\Inventory\Inventory;
 use Eloysium\Inventory\Models\StockTransfer;
 use Eloysium\Inventory\Support\Quantity;
 use Eloysium\Inventory\Support\Resolve;
+use Eloysium\Inventory\Support\VariantLocks;
 use Illuminate\Support\Facades\DB;
 
 /** Creates a draft transfer between two physical locations. */
@@ -44,6 +45,8 @@ final class CreateTransfer
             ]);
             $transfer->setCustomFields($data->customFields);
             $transfer->save();
+
+            VariantLocks::acquire(array_map(fn ($line) => Resolve::variant($line->variant)->id, $data->lines));
 
             foreach ($data->lines as $line) {
                 $variant = Resolve::variant($line->variant);

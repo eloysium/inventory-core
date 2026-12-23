@@ -1,13 +1,42 @@
 <?php
 
+use Eloysium\Inventory\Actions\Documents\CreateAdjustment;
+use Eloysium\Inventory\Actions\Documents\CreateStockCount;
+use Eloysium\Inventory\Actions\Documents\CreateTransfer;
+use Eloysium\Inventory\Actions\Documents\ReceiveTransfer;
+use Eloysium\Inventory\Actions\Documents\RecordCount;
+use Eloysium\Inventory\Actions\Documents\ResolveTransferDiscrepancy;
+use Eloysium\Inventory\Actions\Documents\ReverseTransfer;
+use Eloysium\Inventory\Actions\Documents\ShipTransfer;
+use Eloysium\Inventory\Actions\Documents\StartStockCount;
+use Eloysium\Inventory\Actions\Stock\AdjustStock;
 use Eloysium\Inventory\Contracts\NumberGenerator;
+use Eloysium\Inventory\Data\AdjustmentData;
+use Eloysium\Inventory\Data\AdjustmentLineData;
+use Eloysium\Inventory\Data\CountEntryData;
+use Eloysium\Inventory\Data\PostingOptions;
+use Eloysium\Inventory\Data\StockCountData;
+use Eloysium\Inventory\Data\TransferData;
+use Eloysium\Inventory\Data\TransferLineData;
 use Eloysium\Inventory\Database\Seeders\SystemLocationsSeeder;
 use Eloysium\Inventory\Database\Seeders\UnitsSeeder;
-use Eloysium\Inventory\Data\PostingOptions;
+use Eloysium\Inventory\Enums\LocationUsage;
 use Eloysium\Inventory\Enums\MovementType;
+use Eloysium\Inventory\Enums\TransferResolution;
 use Eloysium\Inventory\Exceptions\InsufficientStock;
+use Eloysium\Inventory\Exceptions\InvalidMovement;
+use Eloysium\Inventory\Ledger\MovementBatch;
+use Eloysium\Inventory\Ledger\PlannedMovement;
+use Eloysium\Inventory\Ledger\StockLedger;
+use Eloysium\Inventory\Models\Location;
+use Eloysium\Inventory\Models\StockAdjustmentLine;
+use Eloysium\Inventory\Models\StockCountLine;
 use Eloysium\Inventory\Models\StockMovement;
+use Eloysium\Inventory\Models\StockTransferLine;
+use Eloysium\Inventory\Models\Variant;
+use Eloysium\Inventory\Support\Quantity;
 use Eloysium\Inventory\Tests\Fixtures\Stock;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Foundation\Testing\RefreshDatabaseState;
 use Illuminate\Support\Facades\DB;
 
@@ -269,4 +298,128 @@ it('hands out numbers for a brand-new sequence concurrently without deadlocks', 
     for ($i = 0; $i < $rounds; $i++) {
         expect(array_column($numbers, $i))->toEqualCanonicalizing(['000001', '000002', '000003']);
     }
+});
+
+/**
+ * Runs $first in a transaction and pauses it at the first $event of
+ * $pauseOn, until a second process has started $second and had time to reach
+ * its locks. Neither side retries, so a deadlock surfaces as an error.
+ *
+ * @param  class-string<Model>  $pauseOn
+ * @return array{string, string} What each side ended with.
+ */
+function interleave(Closure $first, string $pauseOn, string $event, Closure $second): array
+{
+    $started = sys_get_temp_dir().'/inventory-started-'.getmypid().'-'.bin2hex(random_bytes(4));
+
+    $attempt = function (Closure $work): string {
+        try {
+            DB::transaction($work);
+
+            return 'ok';
+        } catch (InvalidMovement $e) {
+            return 'refused: '.$e->getMessage();
+        } catch (Throwable $e) {
+            return 'error: '.$e::class.' '.$e->getMessage();
+        }
+    };
+
+    $child = forkChild(function () use ($attempt, $second, $started): string {
+        DB::connection()->getPdo();
+        touch($started);
+
+        return $attempt($second);
+    });
+
+    $paused = false;
+    $pauseOn::{$event}(function () use ($child, $started, &$paused): void {
+        if ($paused) {
+            return;
+        }
+
+        $paused = true;
+        ($child['go'])();
+        $deadline = microtime(true) + 10;
+
+        while (! file_exists($started) && microtime(true) < $deadline) {
+            usleep(1_000);
+        }
+
+        expect(file_exists($started))->toBeTrue('The second process never started.');
+        usleep(400_000);
+    });
+
+    try {
+        $result = $attempt($first);
+        expect($paused)->toBeTrue('The first process never reached the pause.');
+
+        return [$result, ($child['wait'])()];
+    } finally {
+        @unlink($started);
+    }
+}
+
+/** @param  list<Variant>  $variants  Received in one batch, which locks them in id order. */
+function receiveAll(array $variants, Location $to): void
+{
+    app(StockLedger::class)->post(new MovementBatch(MovementType::Receipt, array_map(
+        fn (Variant $v) => new PlannedMovement($v, Location::system(LocationUsage::Supplier), $to, Quantity::of(1)),
+        $variants,
+    )));
+}
+
+it('creates documents while a posting locks the same variants in another order', function (string $document) {
+    [$first, $second] = [Stock::variant(['name' => 'First']), Stock::variant(['name' => 'Second'])];
+    [$a, $b] = [Stock::location('WH1'), Stock::location('WH2')];
+
+    // Lines go in as second, then first; the ledger locks first, then second.
+    // A count's lines follow its locations, so stock the second variant in the first one.
+    if ($document === 'count') {
+        $root = Stock::location('ROOT');
+        $bins = [Stock::location('A', $root), Stock::location('B', $root)];
+        Stock::receive($second, $bins[0], 1, '1');
+        Stock::receive($first, $bins[1], 1, '1');
+    }
+
+    [$create, $line] = match ($document) {
+        'adjustment' => [fn () => app(CreateAdjustment::class)(new AdjustmentData($a, [new AdjustmentLineData($second, 1), new AdjustmentLineData($first, 1)])), StockAdjustmentLine::class],
+        'transfer' => [fn () => app(CreateTransfer::class)(new TransferData($a, $b, [new TransferLineData($second, 1), new TransferLineData($first, 1)])), StockTransferLine::class],
+        'count' => [fn () => app(CreateStockCount::class)(new StockCountData($root)), StockCountLine::class],
+    };
+
+    expect(interleave($create, $line, 'created', fn () => receiveAll([$first, $second], $a)))->toBe(['ok', 'ok']);
+})->with(['adjustment', 'transfer', 'count']);
+
+it('reverses a transfer whose legs moved different variants while a posting locks them all', function () {
+    [$first, $second] = [Stock::variant(['name' => 'First']), Stock::variant(['name' => 'Second'])];
+    [$a, $b] = [Stock::location('WH1'), Stock::location('WH2')];
+    receiveAll([$first, $second], $a);
+
+    // The first variant arrives, the second is lost: the resolve leg holds only the second.
+    $transfer = app(CreateTransfer::class)(new TransferData($a, $b, [new TransferLineData($first, 1), new TransferLineData($second, 1)]));
+    app(ShipTransfer::class)($transfer);
+    app(ReceiveTransfer::class)($transfer, [$transfer->lines()->where('variant_id', $first->id)->value('id') => 1]);
+    app(ResolveTransferDiscrepancy::class)($transfer, TransferResolution::Loss);
+
+    $results = interleave(fn () => app(ReverseTransfer::class)($transfer), StockMovement::class, 'created', fn () => receiveAll([$first, $second], $a));
+
+    expect($results)->toBe(['ok', 'ok'])
+        ->and(Stock::onHand($first, $a))->toBe('2.000000')
+        ->and(Stock::onHand($second, $a))->toBe('2.000000');
+});
+
+it('refuses an adjustment in a frozen location while an unlisted variant is being counted there', function () {
+    $wh = Stock::location('WH1');
+    Stock::receive(Stock::variant(['name' => 'Listed']), $wh, 1, '1');
+    $found = Stock::variant(['name' => 'Found']);
+    $count = app(CreateStockCount::class)(new StockCountData($wh, freezeLocation: true));
+    app(StartStockCount::class)($count);
+
+    [$recorded, $adjusted] = interleave(
+        fn () => app(RecordCount::class)($count, new CountEntryData($found, 1)),
+        StockCountLine::class, 'creating',
+        fn () => app(AdjustStock::class)($found, $wh, 1),
+    );
+
+    expect($recorded)->toBe('ok')->and($adjusted)->toStartWith('refused: ')->toContain('frozen');
 });

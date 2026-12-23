@@ -4,10 +4,12 @@ namespace Eloysium\Inventory\Actions\Documents;
 
 use Eloysium\Inventory\Enums\TransferStatus;
 use Eloysium\Inventory\Exceptions\DocumentStateInvalid;
+use Eloysium\Inventory\Guards\StockCountFreezeGuard;
 use Eloysium\Inventory\Inventory;
 use Eloysium\Inventory\Ledger\BatchReverser;
 use Eloysium\Inventory\Models\StockMovementBatch;
 use Eloysium\Inventory\Models\StockTransfer;
+use Eloysium\Inventory\Support\VariantLocks;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -28,6 +30,11 @@ final class ReverseTransfer
             if (! in_array($locked->status, [TransferStatus::Received, TransferStatus::Discrepancy], true)) {
                 throw DocumentStateInvalid::expected($locked->number, 'received or discrepancy', $locked->status->value);
             }
+
+            // Each leg may hold only some of the variants. Lock them all now, in the ledger's
+            // order (after any frozen counts), so a later leg never needs a lower id.
+            StockCountFreezeGuard::lockFreezes([$locked->fromLocation, $locked->toLocation]);
+            VariantLocks::acquire($locked->lines()->pluck('variant_id')->all());
 
             $batches = Inventory::model('stock_movement_batch', StockMovementBatch::class);
 

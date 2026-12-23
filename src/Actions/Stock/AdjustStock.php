@@ -9,6 +9,7 @@ use Eloysium\Inventory\Data\AdjustmentData;
 use Eloysium\Inventory\Data\AdjustmentLineData;
 use Eloysium\Inventory\Data\PostingOptions;
 use Eloysium\Inventory\Exceptions\IdempotencyKeyConflict;
+use Eloysium\Inventory\Guards\StockCountFreezeGuard;
 use Eloysium\Inventory\Inventory;
 use Eloysium\Inventory\Ledger\StockLedger;
 use Eloysium\Inventory\Models\Location;
@@ -49,7 +50,12 @@ final class AdjustStock
         }
 
         try {
-            return DB::transaction(fn () => ($this->post)(($this->create)($data), $options));
+            return DB::transaction(function () use ($data, $options): StockAdjustment {
+                // Creating the document locks the variant, and posting checks for frozen counts: lock those first.
+                StockCountFreezeGuard::lockFreezes([Resolve::location($data->location)]);
+
+                return ($this->post)(($this->create)($data), $options);
+            });
         } catch (IdempotencyKeyConflict|UniqueConstraintViolationException $e) {
             // A concurrent request with the same key committed first; our document was rolled back.
             if ($key !== null && ($existing = $this->replayed($key, $data, $options, locking: true))) {

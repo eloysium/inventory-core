@@ -10,6 +10,7 @@ use Eloysium\Inventory\Inventory;
 use Eloysium\Inventory\Models\StockCount;
 use Eloysium\Inventory\Models\StockLevel;
 use Eloysium\Inventory\Support\Resolve;
+use Eloysium\Inventory\Support\VariantLocks;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -49,6 +50,8 @@ final class CreateStockCount
                 ->when($variantIds !== null, fn ($q) => $q->whereIn('variant_id', $variantIds))
                 ->orderBy('location_id')->orderBy('variant_id')
                 ->get(['variant_id', 'location_id', 'on_hand']);
+
+            VariantLocks::acquire($levels->pluck('variant_id')->all());
 
             foreach ($levels as $level) {
                 $count->lines()->create([
