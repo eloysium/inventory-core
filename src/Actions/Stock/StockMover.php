@@ -11,7 +11,6 @@ use Eloysium\Inventory\Data\StockUnitData;
 use Eloysium\Inventory\Enums\LocationUsage;
 use Eloysium\Inventory\Enums\MovementType;
 use Eloysium\Inventory\Exceptions\IdempotencyKeyConflict;
-use Eloysium\Inventory\Exceptions\InvalidLot;
 use Eloysium\Inventory\Exceptions\InvalidMovement;
 use Eloysium\Inventory\Exceptions\InvalidStockUnit;
 use Eloysium\Inventory\Guards\StockCountFreezeGuard;
@@ -69,7 +68,7 @@ final class StockMover
             // Creating the lot or units locks the variant; frozen counts come first (spec §5.1).
             StockCountFreezeGuard::lockFreezes([$from, $to]);
 
-            $lot = $new === null ? null : $this->firstOrCreate($variant, $new);
+            $lot = $new === null ? null : $this->createLot->firstOrCreate($variant, $new);
             $units = $newUnits ? $this->registerUnits->firstOrCreate($variant, $data->units ?? []) : [];
 
             return $this->ledger->post($this->batch($type, $data, $variant, $from, $to, $lot, $units));
@@ -84,16 +83,6 @@ final class StockMover
         }
 
         return $lot instanceof LotData ? $lot : new LotData($lot);
-    }
-
-    private function firstOrCreate(Variant $variant, LotData $data): Lot
-    {
-        try {
-            return ($this->createLot)($variant, $data);
-        } catch (InvalidLot $e) {
-            // Another receipt created it first. Locking read: our snapshot may predate it.
-            return Lots::find($variant, $data, locking: true) ?? throw $e;
-        }
     }
 
     /**

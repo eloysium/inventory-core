@@ -25,6 +25,8 @@ use Illuminate\Support\Facades\DB;
  */
 final class PostAdjustment
 {
+    private const ATTEMPTS = 3;
+
     public function __construct(
         private readonly StockLedger $ledger,
         private readonly CurrentUserResolver $user,
@@ -57,7 +59,7 @@ final class PostAdjustment
             event(new AdjustmentPosted($locked));
 
             return $adjustment->setRawAttributes($locked->getAttributes(), true);
-        });
+        }, self::ATTEMPTS);
     }
 
     /**
@@ -67,7 +69,8 @@ final class PostAdjustment
      */
     public function replays(StockAdjustment $adjustment, PostingOptions $options): bool
     {
-        return Replay::matches($adjustment->batch_id, $options, fn () => $this->batchFor($adjustment, $options));
+        // AdjustStock calls this outside our transaction. With one here, batchFor() can tell whether a caller has another.
+        return DB::transaction(fn () => Replay::matches($adjustment->batch_id, $options, fn () => $this->batchFor($adjustment, $options)));
     }
 
     private function batchFor(StockAdjustment $adjustment, PostingOptions $options): MovementBatch
@@ -76,8 +79,12 @@ final class PostAdjustment
         $location = $adjustment->location;
         $lines = [];
 
-        // Locking read, for the same reason as the batch lookup in replays().
-        foreach ($adjustment->lines()->with(['variant.product.baseUnit', 'lot', 'stockUnit'])->orderBy('id')->sharedLock()->get() as $line) {
+        // A caller's transaction may have an older snapshot, so lock there. Not in our own: on MySQL
+        // it would also lock the gap where new adjustments insert their lines.
+        $rows = $adjustment->lines()->with(['variant.product.baseUnit', 'lot', 'stockUnit'])
+            ->when(DB::transactionLevel() > 1, fn ($q) => $q->sharedLock())->get()->sortBy('id');
+
+        foreach ($rows as $line) {
             $delta = Quantity::of($line->quantity_delta);
             $adding = $delta->isPositive();
 

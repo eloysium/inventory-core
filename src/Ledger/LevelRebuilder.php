@@ -10,6 +10,7 @@ use Eloysium\Inventory\Models\StockLevel;
 use Eloysium\Inventory\Models\StockMovement;
 use Eloysium\Inventory\Models\Variant;
 use Eloysium\Inventory\Support\Decimals;
+use Eloysium\Inventory\Support\VariantLocks;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -22,6 +23,27 @@ final class LevelRebuilder
      * @return list<array{variant_id: int, location_id: int, lot_id: int|null, ledger: string, level: string}>
      */
     public function drift(?int $variantId = null): array
+    {
+        $suspects = array_unique(array_column($this->compare($variantId), 'variant_id'));
+        $drift = [];
+
+        // A posting between reading the ledger and the levels looks like drift: look again
+        // with the variant locked, one at a time so postings are barely held up.
+        foreach ($suspects as $id) {
+            array_push($drift, ...DB::transaction(function () use ($id): array {
+                VariantLocks::acquire([$id]);
+
+                return $this->compare($id);
+            }));
+        }
+
+        return $drift;
+    }
+
+    /**
+     * @return list<array{variant_id: int, location_id: int, lot_id: int|null, ledger: string, level: string}>
+     */
+    private function compare(?int $variantId): array
     {
         $expected = $this->ledgerBalances($variantId);
         $actual = [];
@@ -66,7 +88,7 @@ final class LevelRebuilder
                 ->orderBy('variant_id')->orderBy('location_id')->orderBy('lot_key')
                 ->lockForUpdate()->get(['id']);
 
-            $drift = $this->drift($variantId);
+            $drift = $this->compare($variantId);
 
             foreach ($drift as $row) {
                 $model::query()->updateOrCreate(

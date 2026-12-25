@@ -130,7 +130,7 @@ final class StockLedger
             $total = $totals[$i];
             $source = $line->source ?? $options->source;
 
-            $movements->push($movementModel::query()->create([
+            $movements->push($movement = $movementModel::query()->create([
                 'batch_id' => $posted->id,
                 'type' => $batch->type,
                 'variant_id' => $line->variant->id,
@@ -150,6 +150,7 @@ final class StockLedger
                 'occurred_at' => $occurredAt,
                 'created_by' => $userId,
             ]));
+            $units->moved($line, $movement->id);
         }
 
         foreach ($context->levels() as $level) {

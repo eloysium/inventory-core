@@ -85,23 +85,32 @@ return new class extends Migration
                 ->constrained(Inventory::table('variants'))->restrictOnDelete();
             $table->foreignId('location_id')
                 ->constrained(Inventory::table('locations'))->restrictOnDelete();
-            $table->unsignedBigInteger('lot_id')->nullable();
+            $table->foreignId('lot_id')->nullable()
+                ->constrained(Inventory::table('lots'))->restrictOnDelete();
+            $table->foreignId('stock_unit_id')->nullable()
+                ->constrained(Inventory::table('stock_units'))->restrictOnDelete();
+            // lot_id ?? 0 and stock_unit_id ?? 0, set by the model, so the unique key works without them.
+            $table->unsignedBigInteger('lot_key')->default(0);
+            $table->unsignedBigInteger('unit_key')->default(0);
             // Informational, captured when counting starts.
             $table->decimal('expected_quantity', 20, 6)->default(0);
             $table->decimal('counted_quantity', 20, 6)->nullable();
             $table->dateTime('counted_at')->nullable();
-            // Highest stock_movements.id when it was counted: the line is compared
-            // with stock as of that movement (exact, unlike a timestamp).
-            $table->unsignedBigInteger('as_of_movement_id')->nullable();
+            // What the system had when it was counted: the line is compared with this.
+            $table->decimal('system_quantity', 20, 6)->nullable();
+            // Serial lines: the unit's last movement and location when it was counted.
+            $table->unsignedBigInteger('unit_movement_id')->nullable();
+            $table->foreignId('unit_location_id')->nullable()
+                ->constrained(Inventory::table('locations'))->restrictOnDelete();
             $table->string('counted_by', 64)->nullable();
             // Stored at posting (spec §8.6), so the variance never changes afterwards.
-            $table->decimal('system_quantity', 20, 6)->nullable();
             $table->decimal('difference_quantity', 20, 6)->nullable();
             $table->decimal('difference_cost', 24, 6)->nullable();
             $table->string('reason', 64)->nullable();
             $table->timestamps();
 
-            $table->unique(['count_id', 'variant_id', 'location_id']);
+            // Named: the generated name is too long for MySQL.
+            $table->unique(['count_id', 'variant_id', 'location_id', 'lot_key', 'unit_key'], Inventory::table('stock_count_lines').'_item_unique');
         });
     }
 

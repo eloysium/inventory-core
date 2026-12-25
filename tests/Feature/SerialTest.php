@@ -5,27 +5,20 @@ use Eloysium\Inventory\Actions\Catalog\CreateLot;
 use Eloysium\Inventory\Actions\Catalog\RegisterStockUnits;
 use Eloysium\Inventory\Actions\Catalog\UpdateStockUnit;
 use Eloysium\Inventory\Actions\Documents\CreateAdjustment;
-use Eloysium\Inventory\Actions\Documents\CreateStockCount;
 use Eloysium\Inventory\Actions\Documents\CreateTransfer;
 use Eloysium\Inventory\Actions\Documents\PostAdjustment;
 use Eloysium\Inventory\Actions\Documents\ReceiveTransfer;
-use Eloysium\Inventory\Actions\Documents\RecordCount;
 use Eloysium\Inventory\Actions\Documents\ResolveTransferDiscrepancy;
 use Eloysium\Inventory\Actions\Documents\ReverseTransfer;
 use Eloysium\Inventory\Actions\Documents\ShipTransfer;
-use Eloysium\Inventory\Actions\Documents\StartStockCount;
 use Eloysium\Inventory\Actions\Stock\AdjustStock;
-use Eloysium\Inventory\Actions\Stock\ImportOpeningStock;
 use Eloysium\Inventory\Actions\Stock\ReceiveStock;
 use Eloysium\Inventory\Actions\Stock\ReverseMovementBatch;
 use Eloysium\Inventory\Actions\Stock\ScrapStock;
 use Eloysium\Inventory\Data\AdjustmentData;
 use Eloysium\Inventory\Data\AdjustmentLineData;
-use Eloysium\Inventory\Data\CountEntryData;
 use Eloysium\Inventory\Data\LotData;
-use Eloysium\Inventory\Data\OpeningStockRow;
 use Eloysium\Inventory\Data\PostingOptions;
-use Eloysium\Inventory\Data\StockCountData;
 use Eloysium\Inventory\Data\StockMoveData;
 use Eloysium\Inventory\Data\StockUnitData;
 use Eloysium\Inventory\Data\TransferData;
@@ -40,7 +33,6 @@ use Eloysium\Inventory\Exceptions\InvalidLot;
 use Eloysium\Inventory\Exceptions\InvalidMovement;
 use Eloysium\Inventory\Exceptions\InvalidProduct;
 use Eloysium\Inventory\Exceptions\InvalidStockUnit;
-use Eloysium\Inventory\Exceptions\OpeningStockImportFailed;
 use Eloysium\Inventory\Exceptions\SerialNotAtLocation;
 use Eloysium\Inventory\Exceptions\TrackingTypeLocked;
 use Eloysium\Inventory\Exceptions\UnknownAttribute;
@@ -435,24 +427,6 @@ it('locks the tracking type once a unit exists', function () {
     app(RegisterStockUnits::class)($this->phone, ['A']);
 
     expect(fn () => app(ChangeTrackingType::class)($this->phone->product, TrackingType::Quantity))->toThrow(TrackingTypeLocked::class);
-});
-
-it('leaves serial products out of counts and opening stock until they are supported', function () {
-    Stock::receiveUnits($this->phone, $this->wh, ['A'], '10');
-    $pen = Stock::variant(['name' => 'Pen']);
-    Stock::receive($pen, $this->wh, 3, '1');
-
-    $count = app(CreateStockCount::class)(new StockCountData($this->wh));
-    app(StartStockCount::class)($count);
-    expect($count->lines()->pluck('variant_id')->all())->toBe([$pen->id])
-        ->and(fn () => app(RecordCount::class)($count, new CountEntryData($this->phone, 1)))->toThrow(InvalidMovement::class, 'serial');
-
-    try {
-        app(ImportOpeningStock::class)([new OpeningStockRow($this->phone, $this->wh, 1)]);
-        $this->fail('The import should have been refused.');
-    } catch (OpeningStockImportFailed $e) {
-        expect(json_encode($e->context()))->toContain('serial-tracked');
-    }
 });
 
 it('never takes an accented serial for the plain one', function () {

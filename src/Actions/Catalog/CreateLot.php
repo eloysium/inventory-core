@@ -68,6 +68,33 @@ final class CreateLot
         return $lot;
     }
 
+    /**
+     * The lot of a receipt: the existing one, or a new one from its code.
+     *
+     * @internal
+     */
+    public function firstOrCreate(Variant $variant, Lot|LotData|int|string $lot): Lot
+    {
+        $found = Lots::find($variant, $lot);
+
+        if ($found !== null) {
+            return $found;
+        }
+
+        if ($lot instanceof Lot || is_int($lot)) {
+            throw InvalidLot::unknown($lot instanceof Lot ? $lot->code : '#'.$lot, $variant->sku);
+        }
+
+        $data = $lot instanceof LotData ? $lot : new LotData($lot);
+
+        try {
+            return $this($variant, $data);
+        } catch (InvalidLot $e) {
+            // Another receipt created it first. Locking read: our snapshot may predate it.
+            return Lots::find($variant, $data, locking: true) ?? throw $e;
+        }
+    }
+
     private static function takesLots(TrackingType $type): bool
     {
         return $type !== TrackingType::Quantity;

@@ -86,6 +86,14 @@ final class UnitTracker
         $unit->setRelation('location', $unit->location_id === null ? null : $line->to);
     }
 
+    /** Call once the line's movement exists. */
+    public function moved(PlannedMovement $line, int $movementId): void
+    {
+        if ($line->unit !== null) {
+            $this->unit($line)->last_movement_id = $movementId;
+        }
+    }
+
     public function save(): void
     {
         foreach ($this->units as $unit) {
@@ -148,11 +156,16 @@ final class UnitTracker
      */
     private function assertNotMovedSince(StockUnit $unit, int $movementId): void
     {
-        // Locking read: our snapshot may be older than the unit's last movement. The reversals
+        if ($unit->last_movement_id === $movementId) {
+            return;
+        }
+
+        // Locking read: our snapshot may be older than the unit's last movement. Not ordered by id:
+        // MySQL would then scan the primary key and lock the end of the ledger. The reversals
         // are matched in PHP, because a subquery would not be a locking read on MySQL.
         $later = Inventory::model('stock_movement', StockMovement::class)::query()
             ->where('stock_unit_id', $unit->id)->where('id', '>', $movementId)
-            ->orderBy('id')->sharedLock()->get(['id', 'batch_id', 'reverses_id']);
+            ->sharedLock()->get(['id', 'batch_id', 'reverses_id']);
         $reversed = $later->pluck('reverses_id')->filter()->all();
 
         foreach ($later as $movement) {

@@ -20,8 +20,8 @@ final class StartStockCount
         return DB::transaction(function () use ($count): StockCount {
             $locked = StockCounts::lock($count, StockCountStatus::Draft);
 
-            foreach ($locked->lines as $line) {
-                $line->update(['expected_quantity' => (string) StockCounts::onHand($line->variant_id, $line->location_id)]);
+            foreach ($locked->lines()->with('stockUnit')->get() as $line) {
+                $line->update(['expected_quantity' => (string) StockCounts::expected($line)]);
             }
 
             $locked->status = StockCountStatus::Counting;

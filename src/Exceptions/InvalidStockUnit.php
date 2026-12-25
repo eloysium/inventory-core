@@ -54,6 +54,14 @@ class InvalidStockUnit extends InventoryException
         return self::make("A line holds one serial unit: quantity [{$quantity}] is not possible for [{$serial}].", ['serial' => $serial, 'quantity' => $quantity]);
     }
 
+    /** @param  list<array{sku: string, serial: string, location: string}>  $units  Where the system has each one. */
+    public static function outsideCount(string $count, array $units): self
+    {
+        $list = implode(', ', array_map(fn (array $u) => "[{$u['serial']}] of [{$u['sku']}] at [{$u['location']}]", $units));
+
+        return self::make("[{$count}] found serials the system has outside the counted location: {$list}. Transfer them first, then post the count.", ['count' => $count, 'units' => $units]);
+    }
+
     public static function reserved(string $serial): self
     {
         return self::make("Serial [{$serial}] is reserved and can only move between physical locations.", ['serial' => $serial]);
