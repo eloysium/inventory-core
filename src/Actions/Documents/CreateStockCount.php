@@ -6,6 +6,7 @@ use Eloysium\Inventory\Actions\Stock\StockMover;
 use Eloysium\Inventory\Contracts\NumberGenerator;
 use Eloysium\Inventory\Data\StockCountData;
 use Eloysium\Inventory\Enums\StockCountStatus;
+use Eloysium\Inventory\Enums\TrackingType;
 use Eloysium\Inventory\Inventory;
 use Eloysium\Inventory\Models\StockCount;
 use Eloysium\Inventory\Models\StockLevel;
@@ -45,6 +46,8 @@ final class CreateStockCount
 
             $levels = Inventory::model('stock_level', StockLevel::class)::query()
                 ->where('lot_key', 0)
+                // Serial products are counted per unit, which arrives with M4 step 4.
+                ->whereHas('variant.product', fn ($q) => $q->withTrashed()->where('tracking_type', '!=', TrackingType::Serial))
                 ->whereIn('location_id', $locationIds)
                 ->where('on_hand', '!=', 0)
                 ->when($variantIds !== null, fn ($q) => $q->whereIn('variant_id', $variantIds))

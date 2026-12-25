@@ -15,10 +15,12 @@ use Eloysium\Inventory\Ledger\StockLedger;
 use Eloysium\Inventory\Models\Location;
 use Eloysium\Inventory\Models\Lot;
 use Eloysium\Inventory\Models\StockAdjustment;
+use Eloysium\Inventory\Models\StockUnit;
 use Eloysium\Inventory\Models\Variant;
 use Eloysium\Inventory\Support\Lots;
 use Eloysium\Inventory\Support\Quantity;
 use Eloysium\Inventory\Support\Resolve;
+use Eloysium\Inventory\Support\StockUnits;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 
@@ -44,8 +46,9 @@ final class AdjustStock
         ?string $unitCost = null,
         PostingOptions $options = new PostingOptions,
         Lot|int|string|null $lot = null,
+        StockUnit|int|string|null $unit = null,
     ): StockAdjustment {
-        $data = new AdjustmentData($location, [new AdjustmentLineData($variant, $quantityDelta, $unitCost, $lot)], $reason);
+        $data = new AdjustmentData($location, [new AdjustmentLineData($variant, $quantityDelta, $unitCost, $lot, $unit)], $reason);
         $key = $options->idempotencyKey;
 
         if ($key !== null && ($existing = $this->replayed($key, $data, $options, locking: false))) {
@@ -110,6 +113,7 @@ final class AdjustStock
             && $adjustment->reason === $data->reason
             && $line->variant_id === Resolve::variant($wanted->variant)->id
             && $line->lot_id === Lots::replayed($line->variant, $wanted->lot, $line->lot)?->id
+            && StockUnits::same($wanted->unit, $line->stockUnit)
             && Quantity::of($line->quantity_delta)->isEqualTo(Quantity::of($wanted->quantityDelta))
             && $sameCost;
     }

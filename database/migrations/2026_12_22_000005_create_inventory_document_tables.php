@@ -43,7 +43,8 @@ return new class extends Migration
                 ->constrained(Inventory::table('variants'))->restrictOnDelete();
             $table->foreignId('lot_id')->nullable()
                 ->constrained(Inventory::table('lots'))->restrictOnDelete();
-            $table->unsignedBigInteger('stock_unit_id')->nullable();
+            $table->foreignId('stock_unit_id')->nullable()
+                ->constrained(Inventory::table('stock_units'))->restrictOnDelete();
             $table->decimal('quantity', 20, 6);
             $table->decimal('quantity_received', 20, 6)->default(0);
             $table->decimal('quantity_resolved', 20, 6)->default(0);

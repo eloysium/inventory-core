@@ -17,6 +17,9 @@ use Illuminate\Support\Facades\DB;
  */
 final class CancelTransfer
 {
+    /** Checking serial units takes index gap locks on MySQL, which can deadlock with a neighbouring reversal. */
+    private const ATTEMPTS = 3;
+
     public function __construct(private readonly BatchReverser $reverser) {}
 
     public function __invoke(StockTransfer $transfer, ?string $reason = null): StockTransfer
@@ -36,6 +39,6 @@ final class CancelTransfer
             $locked->save();
 
             return $transfer->setRawAttributes($locked->getAttributes(), true);
-        });
+        }, self::ATTEMPTS);
     }
 }

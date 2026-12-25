@@ -23,5 +23,6 @@ final readonly class InTransitRow
         public string $outstanding,
         public string $outstandingValue,
         public ?string $lot = null,
+        public ?string $serial = null,
     ) {}
 }

@@ -53,7 +53,7 @@ final class InTransitReport
                 't.shipped_at',
                 'm.total_cost as ship_cost',
             ])
-            ->with(['variant.product.baseUnit', 'transfer.fromLocation', 'transfer.toLocation', 'lot'])
+            ->with(['variant.product.baseUnit', 'transfer.fromLocation', 'transfer.toLocation', 'lot', 'stockUnit'])
             ->orderBy($lines.'.id');
         $asOf = $filter->asOf ? CarbonImmutable::instance($filter->asOf) : CarbonImmutable::now();
 
@@ -79,6 +79,7 @@ final class InTransitReport
                 outstanding: (string) $outstanding,
                 outstandingValue: (string) self::value($line, $outstanding),
                 lot: $line->lot?->code,
+                serial: $line->stockUnit?->serial_number,
             );
         };
 

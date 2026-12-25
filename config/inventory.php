@@ -66,6 +66,7 @@ return [
         'custom_field_definition' => \Eloysium\Inventory\Models\CustomFieldDefinition::class,
         'sequence' => \Eloysium\Inventory\Models\Sequence::class,
         'lot' => \Eloysium\Inventory\Models\Lot::class,
+        'stock_unit' => \Eloysium\Inventory\Models\StockUnit::class,
         'stock_movement_batch' => \Eloysium\Inventory\Models\StockMovementBatch::class,
         'stock_movement' => \Eloysium\Inventory\Models\StockMovement::class,
         'stock_level' => \Eloysium\Inventory\Models\StockLevel::class,

@@ -69,9 +69,11 @@ final class ImportOpeningStock
             throw InvalidMovement::nonStockable($variant->sku);
         }
 
-        if ($product->tracking_type !== TrackingType::Quantity) {
-            throw InvalidMovement::lotRequired($variant->sku);
-        }
+        match ($product->tracking_type) {
+            TrackingType::Quantity => null,
+            TrackingType::Batch => throw InvalidMovement::lotRequired($variant->sku),
+            TrackingType::Serial => throw InvalidMovement::serialRequired($variant->sku),
+        };
 
         try {
             $unitCost = $row->unitCost === null ? null : BigDecimal::of($row->unitCost);

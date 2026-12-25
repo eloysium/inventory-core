@@ -43,7 +43,7 @@ final class BatchReverser
 
                 // Last line first: a line may have used stock an earlier line brought in.
 
-                foreach ($batch->movements()->with(['variant.product.baseUnit', 'fromLocation', 'toLocation', 'source', 'lot'])->orderByDesc('id')->get() as $movement) {
+                foreach ($batch->movements()->with(['variant.product.baseUnit', 'fromLocation', 'toLocation', 'source', 'lot', 'stockUnit'])->orderByDesc('id')->get() as $movement) {
                     $lines[] = new PlannedMovement(
                         variant: $movement->variant,
                         from: $movement->toLocation,
@@ -53,6 +53,7 @@ final class BatchReverser
                         reversesId: $movement->id,
                         source: $movement->source_type !== null ? $movement->source : null,
                         lot: $movement->lot,
+                        unit: $movement->stockUnit,
                     );
                 }
 

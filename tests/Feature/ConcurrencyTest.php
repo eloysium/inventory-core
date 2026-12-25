@@ -1,7 +1,9 @@
 <?php
 
 use Eloysium\Inventory\Actions\Catalog\ChangeTrackingType;
+use Eloysium\Inventory\Actions\Catalog\RegisterStockUnits;
 use Eloysium\Inventory\Actions\Catalog\UpdateLot;
+use Eloysium\Inventory\Actions\Catalog\UpdateStockUnit;
 use Eloysium\Inventory\Actions\Documents\CreateAdjustment;
 use Eloysium\Inventory\Actions\Documents\CreateStockCount;
 use Eloysium\Inventory\Actions\Documents\CreateTransfer;
@@ -28,6 +30,7 @@ use Eloysium\Inventory\Enums\TrackingType;
 use Eloysium\Inventory\Enums\TransferResolution;
 use Eloysium\Inventory\Exceptions\InsufficientStock;
 use Eloysium\Inventory\Exceptions\InvalidMovement;
+use Eloysium\Inventory\Exceptions\SerialNotAtLocation;
 use Eloysium\Inventory\Ledger\MovementBatch;
 use Eloysium\Inventory\Ledger\PlannedMovement;
 use Eloysium\Inventory\Ledger\StockLedger;
@@ -39,6 +42,7 @@ use Eloysium\Inventory\Models\StockCountLine;
 use Eloysium\Inventory\Models\StockLevel;
 use Eloysium\Inventory\Models\StockMovement;
 use Eloysium\Inventory\Models\StockTransferLine;
+use Eloysium\Inventory\Models\StockUnit;
 use Eloysium\Inventory\Models\Variant;
 use Eloysium\Inventory\Support\Quantity;
 use Eloysium\Inventory\Tests\Fixtures\Stock;
@@ -478,4 +482,95 @@ it('updates and issues a lot in one transaction while another issue runs', funct
     }, Lot::class, 'updated', $issue);
 
     expect($results)->toBe(['ok', 'ok'])->and(Stock::onHand($variant, $wh))->toBe('3.000000');
+});
+
+it('lets only one of two processes issue the same serial', function () {
+    $variant = Stock::serialVariant();
+    $wh = Stock::location('WH1');
+    Stock::receiveUnits($variant, $wh, ['A', 'B'], '1');
+    $issue = fn () => Stock::issueUnits($variant, $wh, ['A']);
+
+    [$first, $second] = interleave($issue, StockMovement::class, 'created', $issue);
+
+    expect($first)->toBe('ok')->and($second)->toContain('SerialNotAtLocation')
+        ->and(Stock::onHand($variant, $wh))->toBe('1.000000');
+});
+
+it('registers and receives a new serial once when two receipts bring it in together', function () {
+    $variant = Stock::serialVariant();
+    $wh = Stock::location('WH1');
+    $receive = fn () => Stock::receiveUnits($variant, $wh, ['NEW'], '1');
+
+    [$first, $second] = interleave($receive, StockUnit::class, 'created', $receive);
+
+    expect($first)->toBe('ok')->and($second)->toContain('SerialNotAtLocation')->toContain('already in stock')
+        ->and(StockUnit::query()->count())->toBe(1)
+        ->and(Stock::onHand($variant, $wh))->toBe('1.000000');
+});
+
+it('replays a duplicate receipt that would register the same serials', function () {
+    $variant = Stock::serialVariant();
+    $wh = Stock::location('WH1');
+    $receive = fn () => Stock::receiveUnits($variant, $wh, ['A', 'B'], '1', new PostingOptions(idempotencyKey: 'grn'));
+
+    expect(interleave($receive, StockUnit::class, 'created', $receive))->toBe(['ok', 'ok'])
+        ->and(Stock::onHand($variant, $wh))->toBe('2.000000');
+});
+
+it('receives new serials of neighbouring variants together without deadlocks', function () {
+    [$first, $second] = [Stock::serialVariant(['name' => 'First']), Stock::serialVariant(['name' => 'Second'])];
+    $wh = Stock::location('WH1');
+
+    expect(interleave(
+        fn () => Stock::receiveUnits($first, $wh, ['A', 'B', 'C'], '1'),
+        StockUnit::class, 'created',
+        fn () => Stock::receiveUnits($second, $wh, ['A', 'B', 'C'], '1'),
+    ))->toBe(['ok', 'ok'])->and(StockUnit::query()->count())->toBe(6);
+});
+
+it('keeps a serial correction and a movement of the same unit apart', function () {
+    $variant = Stock::serialVariant();
+    $wh = Stock::location('WH1');
+    Stock::receiveUnits($variant, $wh, ['A'], '1');
+    $unit = StockUnit::query()->sole();
+
+    $results = interleave(
+        fn () => app(UpdateStockUnit::class)($unit, ['serial_number' => 'A2']),
+        StockUnit::class, 'updated',
+        fn () => Stock::issueUnits($variant, $wh, [$unit->id]),
+    );
+
+    expect($results)->toBe(['ok', 'ok'])
+        ->and($unit->fresh()->serial_number)->toBe('A2')
+        ->and($unit->fresh()->status->value)->toBe('issued');
+});
+
+it('does not change the tracking type while units are being registered', function () {
+    $variant = Stock::serialVariant();
+
+    [$first, $second] = interleave(
+        fn () => app(RegisterStockUnits::class)($variant, ['A']),
+        StockUnit::class, 'created',
+        fn () => app(ChangeTrackingType::class)($variant->product->fresh(), TrackingType::Quantity),
+    );
+
+    expect($first)->toBe('ok')->and($second)->toContain('TrackingTypeLocked');
+});
+
+it('sees that a unit is in stock at a location newer than the transaction\'s snapshot', function () {
+    $variant = Stock::serialVariant();
+    $wh = Stock::location('WH1');
+    Stock::receiveUnits($variant, $wh, ['A'], '1');
+
+    $child = forkChild(function () use ($variant, $wh) {
+        Stock::transferUnits($variant, $wh, Stock::location('NEW'), ['A']);
+
+        return 'moved';
+    });
+
+    DB::beginTransaction();
+    StockUnit::query()->count(); // takes the snapshot
+    ($child['go'])();
+    expect(($child['wait'])())->toBe('moved')
+        ->and(fn () => Stock::receiveUnits($variant, $wh, ['A'], '1'))->toThrow(SerialNotAtLocation::class, 'already in stock');
 });

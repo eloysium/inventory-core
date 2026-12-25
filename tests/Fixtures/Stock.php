@@ -17,6 +17,7 @@ use Eloysium\Inventory\Enums\TrackingType;
 use Eloysium\Inventory\Ledger\PostedBatch;
 use Eloysium\Inventory\Models\Location;
 use Eloysium\Inventory\Models\Lot;
+use Eloysium\Inventory\Models\StockUnit;
 use Eloysium\Inventory\Models\Variant;
 use Eloysium\Inventory\Queries\StockQuery;
 
@@ -33,6 +34,34 @@ final class Stock
         config(['inventory.features.lots' => true]);
 
         return self::variant(['trackingType' => TrackingType::Batch] + $product);
+    }
+
+    /** A variant of a serial-tracked product; turns the serials feature on. */
+    public static function serialVariant(array $product = []): Variant
+    {
+        config(['inventory.features.serials' => true]);
+
+        return self::variant(['trackingType' => TrackingType::Serial] + $product);
+    }
+
+    public static function receiveUnits(Variant $v, Location $l, array $units, ?string $cost = null, PostingOptions $o = new PostingOptions): PostedBatch
+    {
+        return app(ReceiveStock::class)(new StockMoveData($v, $l, count($units), $cost, options: $o, units: $units));
+    }
+
+    public static function issueUnits(Variant $v, Location $l, array $units, PostingOptions $o = new PostingOptions): PostedBatch
+    {
+        return app(IssueStock::class)(new StockMoveData($v, $l, count($units), options: $o, units: $units));
+    }
+
+    public static function transferUnits(Variant $v, Location $from, Location $to, array $units): PostedBatch
+    {
+        return app(TransferStock::class)(new StockMoveData($v, $from, count($units), toLocation: $to, units: $units));
+    }
+
+    public static function unit(Variant $v, string $serial): StockUnit
+    {
+        return StockUnit::query()->where('variant_id', $v->id)->where('serial_number', $serial)->sole();
     }
 
     public static function location(string $code, ?Location $parent = null, LocationType $type = LocationType::Warehouse): Location

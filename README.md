@@ -77,6 +77,12 @@ use Eloysium\Inventory\Data\StockMoveData;
 app(ReceiveStock::class)(new StockMoveData($variant, $warehouse, 10, '2.50', lot: new LotData('L-001', expiresAt: '2027-06-30')));
 ```
 
+Serial-tracked products (enable `inventory.features.serials`) list the units on every move. A receipt registers new serial numbers, and each unit keeps its own cost, location and status:
+
+```php
+app(ReceiveStock::class)(new StockMoveData($phone, $warehouse, 2, '350', units: ['SN-001', 'SN-002']));
+```
+
 Actions don't authorize. Check permissions in your controller or Filament resource; the ability names are in `Eloysium\Inventory\Enums\Ability`.
 
 ## Customizing
