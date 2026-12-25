@@ -4,6 +4,7 @@ namespace Eloysium\Inventory;
 
 use Eloysium\Inventory\Exceptions\InvalidConfiguration;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\DB;
 
 final class Inventory
 {
@@ -33,6 +34,17 @@ final class Inventory
     public static function table(string $name): string
     {
         return (string) config('inventory.table_prefix', '').$name;
+    }
+
+    /**
+     * The name of an index that a query names in a hint: given to the
+     * migration too, so both agree. It has the connection's prefix, because
+     * index names are unique per schema on Postgres. Laravel accepts no
+     * dashes or dots in a hint.
+     */
+    public static function index(string $table, string $suffix): string
+    {
+        return str_replace(['-', '.'], '_', DB::connection()->getTablePrefix().self::table($table)).'_'.$suffix;
     }
 
     public static function feature(string $name): bool

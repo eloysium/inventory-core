@@ -32,6 +32,8 @@ use Illuminate\Support\Facades\DB;
  */
 final class AdjustStock
 {
+    private const ATTEMPTS = 3;
+
     public function __construct(
         private readonly CreateAdjustment $create,
         private readonly PostAdjustment $post,
@@ -61,7 +63,7 @@ final class AdjustStock
                 StockCountFreezeGuard::lockFreezes([Resolve::location($data->location)]);
 
                 return ($this->post)(($this->create)($data), $options);
-            });
+            }, self::ATTEMPTS);
         } catch (IdempotencyKeyConflict|UniqueConstraintViolationException $e) {
             // A concurrent request with the same key committed first; our document was rolled back.
             if ($key !== null && ($existing = $this->replayed($key, $data, $options, locking: true))) {

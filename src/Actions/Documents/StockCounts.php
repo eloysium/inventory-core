@@ -44,6 +44,34 @@ final class StockCounts
     }
 
     /**
+     * Call before lock() when a count that may be freezing stops counting. On
+     * MySQL the freeze check of a posting locks the status index, then the
+     * row. Changing the status of a locked row takes them the other way
+     * around, and with enough postings that deadlocks on every attempt.
+     * So take the index entry first here too.
+     *
+     * A cancelled count still deadlocks with postings waiting for it: its new
+     * entry goes in the gap before the old one, where they already queue. The
+     * posting is then rolled back, and retries.
+     */
+    public static function lockFreeze(StockCount $count): void
+    {
+        // Only for a count that has the entry: looking for a missing one locks the gap where counts start.
+        // A model loaded without these columns skips this and relies on the retries.
+        $known = $count->getAttributes();
+        $freezing = ($known['freeze_location'] ?? false) && ($known['status'] ?? null) === StockCountStatus::Counting->value;
+
+        if (! $freezing || ! in_array(DB::connection()->getDriverName(), ['mysql', 'mariadb'], true)) {
+            return;
+        }
+
+        Inventory::model('stock_count', StockCount::class)::query()
+            ->forceIndex(Inventory::index('stock_counts', 'status_freeze_location_index'))
+            ->where('status', StockCountStatus::Counting)->where('freeze_location', true)->whereKey($count->id)
+            ->lockForUpdate()->first(['id']);
+    }
+
+    /**
      * The count's lines (or one unit's), in line order, with the count locked.
      * Nobody else can change them then, and in our own transaction a plain
      * read is current. In a caller's it may use an older snapshot, so it has
@@ -62,7 +90,7 @@ final class StockCounts
 
             // Postgres locks only the rows it returns, and Laravel has no index hint for it.
             if (in_array(DB::connection()->getDriverName(), ['mysql', 'mariadb'], true)) {
-                $query->forceIndex(Inventory::table('stock_count_lines').'_item_unique');
+                $query->forceIndex(Inventory::index('stock_count_lines', 'item_unique'));
             }
         }
 
