@@ -19,6 +19,8 @@ use Illuminate\Support\Facades\DB;
  */
 final class ShipTransfer
 {
+    private const ATTEMPTS = 3;
+
     public function __construct(private readonly StockLedger $ledger) {}
 
     public function __invoke(StockTransfer $transfer, PostingOptions $options = new PostingOptions): StockTransfer
@@ -60,6 +62,6 @@ final class ShipTransfer
             }
 
             return $transfer->setRawAttributes($locked->getAttributes(), true);
-        });
+        }, self::ATTEMPTS);
     }
 }

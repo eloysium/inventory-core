@@ -13,7 +13,7 @@ use Generator;
 use Illuminate\Support\Facades\DB;
 
 /**
- * Compares each serial unit's location, status and cost with its newest
+ * Compares each serial unit's location, status, cost and last movement with its newest
  * movement, and repairs them. Counterpart of LevelRebuilder.
  */
 final class UnitRebuilder
@@ -107,6 +107,7 @@ final class UnitRebuilder
             foreach ($chunk as $unit) {
                 $expected = clone $unit;
                 $last = $newest[$unit->id] ?? null;
+                $expected->last_movement_id = $last?->id;
 
                 if ($last === null) {
                     $expected->location_id = null;
@@ -128,6 +129,8 @@ final class UnitRebuilder
         $location = $unit->location_id === null ? 'nowhere' : "location {$unit->location_id}";
         $cost = $unit->unit_cost === null ? 'no cost' : 'cost '.BigDecimal::of($unit->unit_cost);
 
-        return "{$unit->status->value}, {$location}, {$cost}";
+        $movement = $unit->last_movement_id === null ? 'never moved' : "last movement {$unit->last_movement_id}";
+
+        return "{$unit->status->value}, {$location}, {$cost}, {$movement}";
     }
 }

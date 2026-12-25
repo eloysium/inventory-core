@@ -83,6 +83,18 @@ Serial-tracked products (enable `inventory.features.serials`) list the units on 
 app(ReceiveStock::class)(new StockMoveData($phone, $warehouse, 2, '350', units: ['SN-001', 'SN-002']));
 ```
 
+Stock counts and opening stock work per lot and per unit too. A count moves a serial found in another counted location, and refuses to post while the system has one outside them:
+
+```php
+app(RecordCount::class)($count, new CountEntryData($milk, 8, $bin, lot: 'L-001'));
+app(RecordCount::class)($count, new CountEntryData($phone, 1, $bin, unit: 'SN-001')); // 1 = there, 0 = missing
+
+app(ImportOpeningStock::class)([
+    new OpeningStockRow('MILK-1L', 'WH1/A-01', 10, '2.50', lot: new LotData('L-001', expiresAt: '2027-06-30')),
+    new OpeningStockRow('PHONE', 'WH1', 2, '350', units: ['SN-001', 'SN-002']),
+]);
+```
+
 Actions don't authorize. Check permissions in your controller or Filament resource; the ability names are in `Eloysium\Inventory\Enums\Ability`.
 
 ## Customizing

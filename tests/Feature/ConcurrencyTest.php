@@ -4,9 +4,12 @@ use Eloysium\Inventory\Actions\Catalog\ChangeTrackingType;
 use Eloysium\Inventory\Actions\Catalog\RegisterStockUnits;
 use Eloysium\Inventory\Actions\Catalog\UpdateLot;
 use Eloysium\Inventory\Actions\Catalog\UpdateStockUnit;
+use Eloysium\Inventory\Actions\Documents\CompleteStockCount;
 use Eloysium\Inventory\Actions\Documents\CreateAdjustment;
 use Eloysium\Inventory\Actions\Documents\CreateStockCount;
 use Eloysium\Inventory\Actions\Documents\CreateTransfer;
+use Eloysium\Inventory\Actions\Documents\PostAdjustment;
+use Eloysium\Inventory\Actions\Documents\PostStockCount;
 use Eloysium\Inventory\Actions\Documents\ReceiveTransfer;
 use Eloysium\Inventory\Actions\Documents\RecordCount;
 use Eloysium\Inventory\Actions\Documents\ResolveTransferDiscrepancy;
@@ -14,10 +17,12 @@ use Eloysium\Inventory\Actions\Documents\ReverseTransfer;
 use Eloysium\Inventory\Actions\Documents\ShipTransfer;
 use Eloysium\Inventory\Actions\Documents\StartStockCount;
 use Eloysium\Inventory\Actions\Stock\AdjustStock;
+use Eloysium\Inventory\Actions\Stock\ImportOpeningStock;
 use Eloysium\Inventory\Contracts\NumberGenerator;
 use Eloysium\Inventory\Data\AdjustmentData;
 use Eloysium\Inventory\Data\AdjustmentLineData;
 use Eloysium\Inventory\Data\CountEntryData;
+use Eloysium\Inventory\Data\OpeningStockRow;
 use Eloysium\Inventory\Data\PostingOptions;
 use Eloysium\Inventory\Data\StockCountData;
 use Eloysium\Inventory\Data\TransferData;
@@ -38,17 +43,21 @@ use Eloysium\Inventory\Models\Location;
 use Eloysium\Inventory\Models\Lot;
 use Eloysium\Inventory\Models\Product;
 use Eloysium\Inventory\Models\StockAdjustmentLine;
+use Eloysium\Inventory\Models\StockCount;
 use Eloysium\Inventory\Models\StockCountLine;
 use Eloysium\Inventory\Models\StockLevel;
 use Eloysium\Inventory\Models\StockMovement;
+use Eloysium\Inventory\Models\StockMovementBatch;
 use Eloysium\Inventory\Models\StockTransferLine;
 use Eloysium\Inventory\Models\StockUnit;
 use Eloysium\Inventory\Models\Variant;
 use Eloysium\Inventory\Support\Quantity;
 use Eloysium\Inventory\Tests\Fixtures\Stock;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Events\TransactionRolledBack;
 use Illuminate\Foundation\Testing\RefreshDatabaseState;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 
 /*
  * Two processes, two connections, real row locks: only meaningful on MySQL
@@ -573,4 +582,322 @@ it('sees that a unit is in stock at a location newer than the transaction\'s sna
     ($child['go'])();
     expect(($child['wait'])())->toBe('moved')
         ->and(fn () => Stock::receiveUnits($variant, $wh, ['A'], '1'))->toThrow(SerialNotAtLocation::class, 'already in stock');
+});
+
+it('counts a unit while it is being issued, comparing with where it ends up', function (string $firstIs) {
+    $variant = Stock::serialVariant();
+    $wh = Stock::location('WH1');
+    Stock::receiveUnits($variant, $wh, ['A'], '1');
+    $count = app(StartStockCount::class)(app(CreateStockCount::class)(new StockCountData($wh)));
+    $record = fn () => app(RecordCount::class)($count, new CountEntryData($variant, 0, unit: 'A'));
+    $issue = fn () => Stock::issueUnits($variant, $wh, ['A']);
+
+    $results = $firstIs === 'count'
+        ? interleave($record, StockCountLine::class, 'updated', $issue)
+        : interleave($issue, StockMovement::class, 'created', $record);
+
+    $line = $count->lines()->sole();
+    $issued = StockMovement::query()->where('type', MovementType::Issue)->sole();
+
+    expect($results)->toBe(['ok', 'ok'])
+        ->and($line->unit_location_id)->toBe($firstIs === 'count' ? $wh->id : $issued->to_location_id)
+        ->and($line->unit_movement_id < $issued->id)->toBe($firstIs === 'count');
+
+    // Either way the sale explains the missing unit.
+    app(CompleteStockCount::class)($count);
+    app(PostStockCount::class)($count);
+    expect($count->batch_id)->toBeNull()->and(StockUnit::query()->sole()->status->value)->toBe('issued');
+})->with(['count', 'issue']);
+
+it('counts a new line for a found unit while that unit is being received', function () {
+    $variant = Stock::serialVariant();
+    $wh = Stock::location('WH1');
+    app(RegisterStockUnits::class)($variant, ['A']);
+    $count = app(StartStockCount::class)(app(CreateStockCount::class)(new StockCountData($wh)));
+
+    expect(interleave(
+        fn () => app(RecordCount::class)($count, new CountEntryData($variant, 1, unit: 'A')),
+        StockCountLine::class, 'creating', // the unit is locked, the insert's foreign key locks are not taken yet
+        fn () => Stock::receiveUnits($variant, $wh, ['A'], '1'),
+    ))->toBe(['ok', 'ok']);
+
+    app(CompleteStockCount::class)($count);
+    app(PostStockCount::class)($count);
+    expect($count->batch_id)->toBeNull()->and(Stock::onHand($variant, $wh))->toBe('1.000000');
+});
+
+it('does not write off a unit that is sold while the count is being posted', function () {
+    $variant = Stock::serialVariant();
+    $wh = Stock::location('WH1');
+    Stock::receiveUnits($variant, $wh, ['A', 'B'], '1');
+    $count = app(StartStockCount::class)(app(CreateStockCount::class)(new StockCountData($wh)));
+    app(RecordCount::class)($count, new CountEntryData($variant, 0, unit: 'A'));
+    app(RecordCount::class)($count, new CountEntryData($variant, 0, unit: 'B'));
+    app(CompleteStockCount::class)($count);
+
+    expect(interleave(
+        fn () => Stock::issueUnits($variant, $wh, ['A']),
+        StockMovement::class, 'created',
+        fn () => app(PostStockCount::class)($count),
+    ))->toBe(['ok', 'ok'])
+        ->and(Stock::unit($variant, 'A')->status->value)->toBe('issued')
+        ->and(Stock::unit($variant, 'B')->status->value)->toBe('written_off')
+        ->and(Stock::onHand($variant, $wh))->toBe('0.000000');
+});
+
+it('posts a count of units and quantities while a posting moves the same ones', function () {
+    [$pen, $phone] = [Stock::variant(['name' => 'Pen']), Stock::serialVariant()];
+    $wh = Stock::location('WH1');
+    Stock::receive($pen, $wh, 1, '1');
+    Stock::receiveUnits($phone, $wh, ['A'], '1');
+    $count = app(StartStockCount::class)(app(CreateStockCount::class)(new StockCountData($wh)));
+    app(RecordCount::class)($count, new CountEntryData($phone, 0, unit: 'A'));
+    app(RecordCount::class)($count, new CountEntryData($pen, 5));
+    app(CompleteStockCount::class)($count);
+    $customer = Location::system(LocationUsage::Customer);
+
+    [$first, $second] = interleave(
+        fn () => app(PostStockCount::class)($count),
+        StockMovementBatch::class, 'creating', // the units are checked, the ledger has not locked anything yet
+        fn () => app(StockLedger::class)->post(new MovementBatch(MovementType::Issue, [
+            new PlannedMovement($pen, $wh, $customer, Quantity::of(1)),
+            new PlannedMovement($phone, $wh, $customer, Quantity::of(1), unit: Stock::unit($phone, 'A')),
+        ])),
+    );
+
+    expect($first)->toBe('ok')->and($second)->toContain('SerialNotAtLocation')
+        ->and(Stock::onHand($pen, $wh))->toBe('5.000000')
+        ->and(Stock::unit($phone, 'A')->status->value)->toBe('written_off');
+});
+
+it('imports new lots and serials of the same variants in opposite order', function () {
+    [$milk, $phone] = [Stock::batchVariant(['name' => 'Milk']), Stock::serialVariant(['name' => 'Phone'])];
+    $wh = Stock::location('WH1');
+    $lots = new OpeningStockRow($milk, $wh, 5, '1', lot: 'NEW');
+    $units = fn (string $serial) => new OpeningStockRow($phone, $wh, 1, '1', units: [$serial]);
+
+    expect(interleave(
+        fn () => app(ImportOpeningStock::class)([$units('A'), $lots]),
+        StockUnit::class, 'created',
+        fn () => app(ImportOpeningStock::class)([$lots, $units('B')]),
+    ))->toBe(['ok', 'ok'])
+        ->and(Lot::query()->count())->toBe(1)
+        ->and(Stock::onHand($milk, $wh))->toBe('10.000000')
+        ->and(Stock::onHand($phone, $wh))->toBe('2.000000');
+});
+
+it('replays a duplicate import that would create the same lots and serials', function () {
+    [$milk, $phone] = [Stock::batchVariant(['name' => 'Milk']), Stock::serialVariant(['name' => 'Phone'])];
+    $wh = Stock::location('WH1');
+    $import = fn () => app(ImportOpeningStock::class)([
+        new OpeningStockRow($milk, $wh, 5, '1', lot: 'NEW'),
+        new OpeningStockRow($phone, $wh, 2, '1', units: ['A', 'B']),
+    ], new PostingOptions(idempotencyKey: 'go-live'));
+
+    expect(interleave($import, Lot::class, 'created', $import))->toBe(['ok', 'ok'])
+        ->and(Stock::onHand($milk, $wh))->toBe('5.000000')
+        ->and(Stock::onHand($phone, $wh))->toBe('2.000000');
+});
+
+it('counts a lot correctly in a transaction older than a sale', function (string $step) {
+    $milk = Stock::batchVariant();
+    $wh = Stock::location('WH1');
+    Stock::receive($milk, $wh, 10, '1', lot: 'L1');
+    $count = app(StartStockCount::class)(app(CreateStockCount::class)(new StockCountData($wh)));
+    $record = fn () => app(RecordCount::class)($count, new CountEntryData($milk, 6, lot: 'L1'));
+    $post = function () use ($count) {
+        app(CompleteStockCount::class)($count);
+        app(PostStockCount::class)($count);
+    };
+    $child = forkChild(function () use ($milk, $wh, $step, $record) {
+        Stock::issue($milk, $wh, 4, lot: 'L1');
+        $step === 'post' && $record();
+
+        return 'sold';
+    });
+
+    DB::beginTransaction();
+    StockMovement::query()->count(); // takes the snapshot
+    ($child['go'])();
+    expect(($child['wait'])())->toBe('sold');
+    $step === 'record' && $record();
+    $post();
+    DB::commit();
+
+    expect($count->fresh()->batch_id)->toBeNull()->and(Stock::onHand($milk, $wh))->toBe('6.000000');
+})->with(['record', 'post']);
+
+it('zeroes what an uncounted lot has left after a sale it waited for', function () {
+    $milk = Stock::batchVariant();
+    $wh = Stock::location('WH1');
+    Stock::receive($milk, $wh, 10, '1', lot: 'L1');
+    $count = app(StartStockCount::class)(app(CreateStockCount::class)(new StockCountData($wh)));
+    app(CompleteStockCount::class)($count);
+
+    expect(interleave(
+        fn () => Stock::issue($milk, $wh, 4, lot: 'L1'),
+        StockMovement::class, 'created',
+        fn () => app(PostStockCount::class)($count, zeroUncounted: true),
+    ))->toBe(['ok', 'ok'])
+        ->and(Stock::onHand($milk, $wh))->toBe('0.000000')
+        ->and($count->lines()->sole()->difference_quantity)->toBe('-6.000000');
+});
+
+it('does not hold up postings of other products while a count of units is posted', function () {
+    $pen = Stock::variant(['name' => 'Pen']);
+    $phone = Stock::serialVariant();
+    [$wh, $other] = [Stock::location('WH1'), Stock::location('WH2')];
+    Stock::receive($pen, $other, 5, '1');
+    $serials = array_map(fn (int $i) => "S{$i}", range(1, 20));
+    app(RegisterStockUnits::class)($phone, $serials);
+    $count = app(StartStockCount::class)(app(CreateStockCount::class)(new StockCountData($wh)));
+
+    foreach ($serials as $serial) {
+        app(RecordCount::class)($count, new CountEntryData($phone, 1, unit: $serial));
+    }
+
+    app(CompleteStockCount::class)($count);
+    $child = forkChild(function () use ($pen, $other) {
+        DB::statement(DB::getDriverName() === 'mysql' ? 'set session innodb_lock_wait_timeout = 2' : "set lock_timeout = '2s'");
+        DB::transaction(fn () => Stock::issue($pen, $other, 1));
+
+        return 'issued';
+    });
+
+    DB::beginTransaction();
+    app(PostStockCount::class)($count);
+    ($child['go'])();
+    $issued = ($child['wait'])(); // before our commit: it must not need our locks
+    DB::commit();
+
+    expect($issued)->toBe('issued')->and(Stock::onHand($phone, $wh))->toBe('20.000000');
+});
+
+it('waits for a count freezing any of its lines before locking variants', function () {
+    [$pen, $phone] = [Stock::variant(['name' => 'Pen']), Stock::serialVariant()];
+    $wh = Stock::location('WH1');
+    [$a, $b] = [Stock::location('A', $wh), Stock::location('B', $wh)];
+    Stock::receiveUnits($phone, $a, ['S1'], '1');
+    Stock::receive($pen, $b, 5, '1');
+    $count = app(StartStockCount::class)(app(CreateStockCount::class)(new StockCountData($wh)));
+    app(RecordCount::class)($count, new CountEntryData($phone, 0, $a, unit: 'S1'));
+    app(RecordCount::class)($count, new CountEntryData($pen, 3, $b));
+    app(CompleteStockCount::class)($count);
+
+    // Enough frozen counts elsewhere for the database to look up the right one by location.
+    for ($i = 0; $i < 30; $i++) {
+        app(StartStockCount::class)(app(CreateStockCount::class)(new StockCountData(Stock::location("X{$i}"), freezeLocation: true)));
+    }
+
+    $freezing = app(StartStockCount::class)(app(CreateStockCount::class)(new StockCountData($b, freezeLocation: true)));
+
+    if (DB::getDriverName() === 'mysql') {
+        DB::select('analyze table inv_stock_counts, inv_locations'); // with old statistics it locks every frozen count
+    }
+
+    [$recorded, $posted] = interleave(
+        fn () => app(RecordCount::class)($freezing, new CountEntryData($pen, 5)),
+        StockCount::class, 'retrieved', // the count is locked, the variant is not
+        fn () => app(PostStockCount::class)($count),
+    );
+
+    expect($recorded)->toBe('ok')->and($posted)->toStartWith('refused: ')->toContain('frozen');
+});
+
+it('keeps a recount that repeats the figure of its older snapshot', function () {
+    $pen = Stock::variant();
+    $wh = Stock::location('WH1');
+    Stock::receive($pen, $wh, 10, '1');
+    $count = app(StartStockCount::class)(app(CreateStockCount::class)(new StockCountData($wh)));
+    $record = fn (int $quantity) => app(RecordCount::class)($count, new CountEntryData($pen, $quantity));
+    $record(5);
+    $child = forkChild(fn () => $record(7)->counted_quantity);
+
+    DB::beginTransaction();
+    StockCountLine::query()->count(); // takes the snapshot
+    ($child['go'])();
+    expect(($child['wait'])())->toBe('7.000000');
+    $record(5);
+    DB::commit();
+
+    expect($count->lines()->sole()->counted_quantity)->toBe('5.000000');
+});
+
+it('posts a document while another is created for the same variant, without a deadlock', function (string $document) {
+    $pen = Stock::variant();
+    [$a, $b] = [Stock::location('WH1'), Stock::location('WH2')];
+    Stock::receive($pen, $a, 10, '1');
+
+    [$create, $post, $line] = match ($document) {
+        'transfer' => [fn () => app(CreateTransfer::class)(new TransferData($a, $b, [new TransferLineData($pen, 1)])), ShipTransfer::class, StockTransferLine::class],
+        'adjustment' => [fn () => app(CreateAdjustment::class)(new AdjustmentData($a, [new AdjustmentLineData($pen, -1)])), PostAdjustment::class, StockAdjustmentLine::class],
+    };
+
+    // Both sides own their transactions and retry, so a deadlock only shows as a rollback.
+    $rollbacks = 0;
+    Event::listen(TransactionRolledBack::class, function () use (&$rollbacks): void {
+        $rollbacks++;
+    });
+    $draft = $create();
+    $child = forkChild(function () use ($create, &$rollbacks): string {
+        $create();
+
+        return "rollbacks: {$rollbacks}";
+    });
+
+    $paused = false;
+    $line::retrieved(function () use ($child, &$paused): void {
+        if (! $paused) {
+            $paused = true;
+            ($child['go'])();
+            usleep(500_000); // our lines are read; let the other side lock the variant and insert its own
+        }
+    });
+    app($post)($draft);
+
+    expect(($child['wait'])())->toBe('rollbacks: 0')
+        ->and($paused)->toBeTrue()->and($rollbacks)->toBe(0)
+        ->and(Stock::onHand($pen, $a))->toBe('9.000000');
+})->with(['transfer', 'adjustment']);
+
+it('does not wait for the variant of a serial that was counted where it is', function () {
+    [$phone, $pen] = [Stock::serialVariant(), Stock::variant(['name' => 'Pen'])];
+    $wh = Stock::location('WH1');
+    Stock::receiveUnits($phone, $wh, ['S1'], '1');
+    Stock::receive($pen, $wh, 5, '1');
+    $count = app(StartStockCount::class)(app(CreateStockCount::class)(new StockCountData($wh)));
+    app(RecordCount::class)($count, new CountEntryData($phone, 1, unit: 'S1'));
+    app(RecordCount::class)($count, new CountEntryData($pen, 4));
+    app(CompleteStockCount::class)($count);
+    $child = forkChild(function () use ($count) {
+        DB::statement(DB::getDriverName() === 'mysql' ? 'set session innodb_lock_wait_timeout = 2' : "set lock_timeout = '2s'");
+        app(PostStockCount::class)($count);
+
+        return 'posted';
+    });
+
+    DB::beginTransaction();
+    Variant::query()->whereKey($phone->id)->lockForUpdate()->first();
+    ($child['go'])();
+    $posted = ($child['wait'])();
+    DB::commit();
+
+    expect($posted)->toBe('posted')->and(Stock::onHand($pen, $wh))->toBe('4.000000')
+        ->and($count->lines()->where('variant_id', $phone->id)->sole()->difference_quantity)->toBe('0.000000');
+});
+
+it('replays a quick adjustment committed after the snapshot of the caller\'s transaction', function () {
+    $pen = Stock::variant();
+    $wh = Stock::location('WH1');
+    $adjust = fn () => app(AdjustStock::class)($pen, $wh, 5, options: new PostingOptions(idempotencyKey: 'k1'))->id;
+    $child = forkChild($adjust);
+
+    DB::beginTransaction();
+    StockMovement::query()->count(); // takes the snapshot
+    ($child['go'])();
+    $first = ($child['wait'])();
+    $again = $adjust();
+    DB::commit();
+
+    expect((string) $again)->toBe($first)->and(Stock::onHand($pen, $wh))->toBe('5.000000');
 });

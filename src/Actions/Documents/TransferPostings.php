@@ -19,6 +19,7 @@ use Eloysium\Inventory\Models\StockTransferLine;
 use Eloysium\Inventory\Support\Quantity;
 use Eloysium\Inventory\Support\Rounding;
 use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Builds the batches of a transfer's legs. Value travels with the stock:
@@ -134,11 +135,18 @@ final class TransferPostings
         return Quantity::of($line->quantity)->minus($line->quantity_received)->minus($line->quantity_resolved);
     }
 
-    /** @return Collection<int, StockTransferLine> */
+    /**
+     * The transfer's lines, in order, with the transfer locked. In our own
+     * transaction a plain read is current then. A caller's may have an older
+     * snapshot, so it has to lock; on MySQL that also locks the gap where new
+     * transfers insert their lines.
+     *
+     * @return Collection<int, StockTransferLine>
+     */
     public static function lines(StockTransfer $transfer): Collection
     {
-        // Locking read: the transfer row is locked, but a plain read could use an older snapshot.
-        return $transfer->lines()->with(['variant.product.baseUnit', 'lot', 'stockUnit'])->orderBy('id')->sharedLock()->get();
+        return $transfer->lines()->with(['variant.product.baseUnit', 'lot', 'stockUnit'])
+            ->when(DB::transactionLevel() > 1, fn ($q) => $q->sharedLock())->get()->sortBy('id')->values();
     }
 
     /** @return array<int, BigDecimal> Ship leg total cost per transfer line id. */

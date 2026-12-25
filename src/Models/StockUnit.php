@@ -22,6 +22,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property int|null $location_id
  * @property StockUnitStatus $status
  * @property string|null $unit_cost
+ * @property int|null $last_movement_id
  * @property-read Variant $variant
  * @property-read Lot|null $lot
  * @property-read Location|null $location
@@ -45,6 +46,7 @@ class StockUnit extends InventoryModel
             'location_id' => 'integer',
             'status' => StockUnitStatus::class,
             'unit_cost' => 'decimal:6',
+            'last_movement_id' => 'integer',
         ];
     }
 

@@ -6,10 +6,13 @@ use Brick\Math\BigDecimal;
 use Eloysium\Inventory\Enums\StockCountStatus;
 use Eloysium\Inventory\Exceptions\DocumentStateInvalid;
 use Eloysium\Inventory\Inventory;
+use Eloysium\Inventory\Models\Location;
 use Eloysium\Inventory\Models\StockCount;
+use Eloysium\Inventory\Models\StockCountLine;
 use Eloysium\Inventory\Models\StockLevel;
-use Eloysium\Inventory\Models\StockMovement;
 use Eloysium\Inventory\Support\Decimals;
+use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Shared steps of the stock count Actions.
@@ -40,37 +43,59 @@ final class StockCounts
         return $locked;
     }
 
-    public static function onHand(int $variantId, int $locationId): BigDecimal
-    {
-        $level = Inventory::model('stock_level', StockLevel::class)::query()
-            ->where('variant_id', $variantId)->where('location_id', $locationId)->where('lot_key', 0)
-            ->value('on_hand');
-
-        return Decimals::fromDatabase($level);
-    }
-
-    /** The newest movement id now: marks "stock as it stands at this moment". */
-    public static function movementMark(): int
-    {
-        return (int) Inventory::model('stock_movement', StockMovement::class)::query()->max('id');
-    }
-
     /**
-     * On hand at a location as it stood when the line was counted: movements
-     * up to the line's mark (spec §4.3). Movements posted while the count is
-     * open, before or after the item was counted, then don't distort the
-     * difference. Ids, not timestamps: created_at has one-second resolution.
+     * The count's lines (or one unit's), in line order, with the count locked.
+     * Nobody else can change them then, and in our own transaction a plain
+     * read is current. In a caller's it may use an older snapshot, so it has
+     * to lock, through the index that starts with count_id: MySQL would
+     * otherwise scan, and lock, the lines of every count.
+     *
+     * @return Collection<int, StockCountLine>
      */
-    public static function onHandAt(int $variantId, int $locationId, int $mark): BigDecimal
+    public static function lines(StockCount $count, ?int $unitId = null): Collection
     {
-        $row = Inventory::model('stock_movement', StockMovement::class)::query()
-            ->where('variant_id', $variantId)
-            ->where('id', '<=', $mark)
-            ->where(fn ($q) => $q->where('to_location_id', $locationId)->orWhere('from_location_id', $locationId))
-            ->selectRaw('sum(case when to_location_id = ? then quantity else 0 end) as qty_in', [$locationId])
-            ->selectRaw('sum(case when from_location_id = ? then quantity else 0 end) as qty_out', [$locationId])
-            ->toBase()->first();
+        $query = $count->lines()
+            ->when($unitId !== null, fn ($q) => $q->where('stock_unit_id', $unitId));
 
-        return Decimals::fromDatabase($row?->qty_in)->minus(Decimals::fromDatabase($row?->qty_out));
+        if (DB::transactionLevel() > 1) {
+            $query->sharedLock();
+
+            // Postgres locks only the rows it returns, and Laravel has no index hint for it.
+            if (in_array(DB::connection()->getDriverName(), ['mysql', 'mariadb'], true)) {
+                $query->forceIndex(Inventory::table('stock_count_lines').'_item_unique');
+            }
+        }
+
+        return $query->get()->sortBy('id')->values();
+    }
+
+    public static function covers(StockCount $count, Location $location): bool
+    {
+        return $location->id === $count->location_id || $location->isDescendantOf($count->location);
+    }
+
+    /** On hand now of a line without a unit. Pass locking, with the variant locked, for a figure to post against. */
+    public static function onHand(StockCountLine $line, bool $locking = false): BigDecimal
+    {
+        // The whole unique key, so the lock is on this row alone.
+        $level = Inventory::model('stock_level', StockLevel::class)::query()
+            ->where('variant_id', $line->variant_id)->where('location_id', $line->location_id)->where('lot_key', $line->lot_id ?? 0)
+            ->when($locking, fn ($q) => $q->sharedLock())
+            ->first(['id', 'on_hand']);
+
+        return Decimals::fromDatabase($level?->on_hand);
+    }
+
+    /** What the system has now for a line, for information: its unit may be there or not. */
+    public static function expected(StockCountLine $line): BigDecimal
+    {
+        return $line->stock_unit_id === null
+            ? self::onHand($line)
+            : self::unitQuantity($line->stockUnit?->location_id === $line->location_id);
+    }
+
+    public static function unitQuantity(bool $present): BigDecimal
+    {
+        return BigDecimal::of($present ? 1 : 0);
     }
 }

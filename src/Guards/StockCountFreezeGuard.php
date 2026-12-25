@@ -65,8 +65,10 @@ final class StockCountFreezeGuard implements MovementGuard
             }
         }
 
-        // Locking read: waits for a StartStockCount in flight, and sees one committed since this
-        // transaction's snapshot (MySQL REPEATABLE READ).
+        // Locking read: sees a count started since this transaction's snapshot (MySQL REPEATABLE READ),
+        // and holds off its completion until we commit. MySQL also waits for a StartStockCount in flight.
+        // Postgres doesn't (it still sees a draft), so a posting that overlaps the start may commit after
+        // it. The count stays right: RecordCount notes what the system has under the variant lock.
         return Inventory::model('stock_count', StockCount::class)::query()
             ->with('location')
             ->where('status', StockCountStatus::Counting)

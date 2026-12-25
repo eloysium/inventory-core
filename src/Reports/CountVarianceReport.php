@@ -13,8 +13,10 @@ use Illuminate\Database\Eloquent\Model;
 
 /**
  * R7: system vs counted quantity per line of a stock count, with the
- * difference and its value as stored at posting (spec §8.6). Before posting,
- * system and difference are null. Honours `locations` and `variants`.
+ * difference and its value as stored at posting (spec §8.6). System is what
+ * was there when the line was counted, null until then; difference is null
+ * before posting. One row per lot or serial for tracked
+ * products. Honours `locations` and `variants`.
  */
 final class CountVarianceReport
 {
@@ -25,7 +27,7 @@ final class CountVarianceReport
             ->where('count_id', $count->id)
             ->when($filter->locations !== [], fn ($q) => $q->whereIn('location_id', Report::subtreeIds($filter->locations)))
             ->when($filter->variants !== [], fn ($q) => $q->whereIn('variant_id', $filter->variants))
-            ->with(['variant.product.baseUnit', 'location'])
+            ->with(['variant.product.baseUnit', 'location', 'lot', 'stockUnit', 'unitLocation'])
             ->orderBy('id');
 
         $map = function (Model $line): CountVarianceRow {
@@ -44,6 +46,9 @@ final class CountVarianceReport
                 difference: $line->difference_quantity,
                 differenceCost: $line->difference_cost,
                 reason: $line->reason,
+                lot: $line->lot?->code,
+                serial: $line->stockUnit?->serial_number,
+                serialLocation: $line->unitLocation?->full_code,
             );
         };
 

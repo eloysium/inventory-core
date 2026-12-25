@@ -170,3 +170,23 @@ it('does not report a unit that moves while it is being checked', function () {
     expect(array_column(app(UnitRebuilder::class)->drift(), 'serial_number'))->toBe(['B'])
         ->and($issued)->toBeTrue();
 });
+
+it('does not report a level that changes while it is being checked', function () {
+    $wh = Stock::location('WH1');
+    [$moving, $broken] = [Stock::variant(), Stock::variant(['name' => 'Broken'])];
+    Stock::receive($moving, $wh, 5);
+    Stock::receive($broken, $wh, 5);
+    DB::table('inv_stock_levels')->where('variant_id', $broken->id)->update(['on_hand' => '99']);
+    $issued = false;
+
+    // Issue right after the check has summed the movements, before it reads the levels.
+    DB::listen(function ($query) use (&$issued, $moving, $wh) {
+        if (! $issued && str_contains($query->sql, 'sum(quantity)') && str_contains($query->sql, 'from_location_id')) {
+            $issued = true;
+            Stock::issue($moving, $wh, 1);
+        }
+    });
+
+    expect(array_column(app(LevelRebuilder::class)->drift(), 'variant_id'))->toBe([$broken->id])
+        ->and($issued)->toBeTrue();
+});

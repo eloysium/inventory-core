@@ -33,11 +33,13 @@ return new class extends Migration
             // Informational: serial movements and levels carry no lot.
             $table->foreignId('lot_id')->nullable()->index()
                 ->constrained(Inventory::table('lots'))->restrictOnDelete();
-            // Location, status and cost are kept in sync by the ledger.
+            // Location, status, cost and last movement are kept in sync by the ledger.
             $table->foreignId('location_id')->nullable()
                 ->constrained(Inventory::table('locations'))->restrictOnDelete();
             $table->string('status', 16)->default('registered');
             $table->decimal('unit_cost', 20, 6)->nullable();
+            // No foreign key: stock_movements is created below and refers to this table.
+            $table->unsignedBigInteger('last_movement_id')->nullable();
             $table->json('custom_fields')->nullable();
             $table->timestamps();
 
@@ -96,8 +98,6 @@ return new class extends Migration
             $table->index(['from_location_id', 'occurred_at']);
             $table->index(['to_location_id', 'occurred_at']);
             $table->index(['type', 'occurred_at']);
-            // Stock counts: on hand as of a movement id mark.
-            $table->index(['variant_id', 'id']);
         });
 
         Schema::create(Inventory::table('stock_levels'), function (Blueprint $table) {
