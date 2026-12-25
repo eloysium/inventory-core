@@ -201,6 +201,7 @@ The installer seeds these **system virtual locations** (no parent): `Suppliers`,
 | location_id | fk nullable | Current location, kept in sync by the ledger: also the virtual one a unit left to (Customers, Scrap). Null when never received, or when its inbound movement was reversed. |
 | status | enum `registered, in_stock, reserved, in_transit, issued, scrapped, written_off` | Kept in sync by the ledger and reservations. The destination decides: internal → `in_stock`, transit → `in_transit`, customer or production → `issued`, scrap → `scrapped`, adjustment → `written_off`, supplier → `registered`. `registered` also means never received, or that the inbound movement was reversed. |
 | unit_cost | decimal(20,6) nullable | Actual cost of this unit, fixed when it is received (§6). Null when it was never received, or the inbound movement was reversed. |
+| last_movement_id | bigint nullable | The unit's newest movement, reversals included; kept in sync by the ledger. No foreign key, as `stock_movements` refers to this table. |
 | custom_fields | json nullable | Assets module data such as warranty and purchase date. |
 
 #### `stock_movement_batches`: one row per posting
@@ -310,12 +311,13 @@ States: `draft → in_transit → received → reversed`, `in_transit → discre
 
 #### `stock_counts` + `stock_count_lines` (milestone M3)
 A stocktake or cycle count. States: `draft → counting → review → posted`.
-- Each line records `counted_quantity` and `counted_at`. At **posting**, the difference is computed as `counted − (on_hand as of counted_at)`, where that past on-hand is derived from the ledger by summing movements up to the line's `as_of_movement_id` (the newest movement id when it was recorded; an id rather than a timestamp, because `created_at` has one-second resolution). Movements that happen during the count therefore don't distort the result. (Ids are allocated at insert, not commit: a posting in flight within milliseconds of a count being recorded can fall on either side of the mark.)
+- Each line records `counted_quantity`, `counted_at` and `system_quantity`: what the system had at the moment `RecordCount` saved the line, read under the variant lock. At **posting**, the difference is `counted − system`. Movements before or after the item was counted therefore don't distort the result, whatever happens in between. An uncounted line that `zeroUncounted` treats as zero is compared with the stock at posting time.
 - `expected_quantity` is shown during review for information only.
 - Optional `freeze_location` blocks movements at the counted locations while the count is `counting` (enforced by a built-in `MovementGuard`).
-- Posting creates `count`-type movements for the differences only, using the same adjustment locations.
-- Batch products are counted per lot and serial products per unit, so a line is unique per (count, variant, location, lot, unit).
-- **A serial found where the system doesn't have it:** if its recorded location is inside the counted subtree, posting moves it there with an internal `count` movement, and its old location shows no loss. If its recorded location is outside the subtree (or in transit), the line is flagged and posting is refused until the unit is transferred. A unit recorded at a non-projected location (sold, scrapped, written off) or at none is a normal gain. Serial lines are compared with the unit's location as of the line's `as_of_movement_id`, like quantities; a unit that has moved since it was counted is left where it is.
+- Posting creates `count`-type movements for the differences only, using the same adjustment locations; misplaced serials move directly between two physical locations.
+- Batch products are counted per lot and serial products per unit, so a line is unique per (count, variant, location, lot, unit). A serial line's quantity is 1 (there) or 0 (missing). Found stock needs an existing lot or a registered serial: `RecordCount` creates neither.
+- **A serial found where the system doesn't have it:** if its recorded location is inside the counted subtree, posting moves it there with an internal `count` movement, and its old location shows no loss. If its recorded location is outside the subtree (or in transit), the line is flagged (`unit_location_id` holds where the system had the unit when it was counted; R7 shows it) and posting is refused, naming every such serial, until the unit is transferred. A unit recorded at a non-projected location (sold, scrapped, written off) or at none is a normal gain. Serial lines are compared with where the unit was when it was counted, like quantities; a unit that has moved since (`stock_units.last_movement_id` differs from the line's `unit_movement_id`) is left where it is.
+- **Variance of a misplaced serial:** the line where it was found stores a difference of +1, and its old line −1 if it was counted as missing there, both at zero cost, since no value was gained or lost. A unit is in one place, so recording it as found returns an earlier "found" line of the same count to uncounted. `zeroUncounted` skips the uncounted lines of units found elsewhere, so a misplaced unit can show +1 with no matching −1: use the cost, not the sum of quantity differences, as the net result of a count.
 
 #### `custom_field_definitions`
 | Column | Type | Notes |
@@ -361,10 +363,16 @@ Inside **one database transaction**, it:
 
    Inserting a row that references a variant (a document line, lot or serial) takes a shared foreign key lock on that variant. An Action that inserts such rows first locks **all** the variants involved, ascending `id` (`Support\VariantLocks`), after locking any freezing counts (`StockCountFreezeGuard::lockFreezes`) and taking its document number. An Action that posts several batches in one transaction, such as `ReverseTransfer`, does the same for all of them up front; otherwise its insert order deadlocks with a posting.
 
+   `RecordCount` locks its count, the variant, then reads the level or unit with a shared lock. `PostStockCount` first saves the new status (its index entry can fall in a gap held by the freeze check of a posting that waits for our variants), then locks the freezing counts for **all** the lines it may move (lines that match move nothing and lock nothing), their variants, and reads levels and units with shared locks before it calls the ledger. Neither locks a range of `stock_movements`: that can block every other posting.
+
+   A document's lines are read with a plain `SELECT` in the Action's own transaction: the document row is locked first, so the read is current. Inside a caller's transaction, whose snapshot may be older, they are read with a shared lock. On MySQL that also locks the index gap where new documents insert their lines, so it can deadlock with an Action creating one.
+
+   The freeze check does not see a `StartStockCount` still in flight on Postgres (MySQL waits for it), so a posting that overlaps the start of a freezing count may commit just after it. The count stays correct: `RecordCount` notes the system quantity under the variant lock, whether or not the location is frozen.
+
    Any code that locks these tables (reservations, counts, modules) must follow the same order. Several postings inside one caller transaction can still deadlock on index gaps, so callers that group postings should retry on deadlock (SQLSTATE 40001). When `StockLedger` owns the outermost transaction, it retries deadlocks and serialization failures (3 attempts); inside a caller's transaction they propagate to the caller.
 4. Calls `CostingMethod` to compute `total_cost` for each line (§6).
 5. Inserts the `stock_movements` rows.
-6. Applies the deltas to `stock_levels`, and updates `stock_units` location, status and cost for serial items.
+6. Applies the deltas to `stock_levels`, and updates `stock_units` location, status, cost and last movement for serial items.
 7. After commit, dispatches events (`StockMoved` per batch, plus threshold events).
 
 ### 5.2 Movement types and default routes
@@ -376,7 +384,7 @@ Inside **one database transaction**, it:
 | `issue` | internal → Customers | `IssueStock` (modules: shipments) |
 | `transfer` | internal → internal, or via Transit | `TransferStock`, `ShipTransfer`/`ReceiveTransfer` |
 | `adjustment` | internal ↔ Inventory Adjustment | `PostAdjustment`, `AdjustStock` |
-| `count` | internal ↔ Inventory Adjustment | `PostStockCount` |
+| `count` | internal ↔ Inventory Adjustment, or internal → internal for a misplaced serial | `PostStockCount` |
 | `scrap` | internal → Scrap | `ScrapStock` |
 | `reversal` | the original route, swapped | `ReverseMovementBatch` |
 
@@ -468,7 +476,7 @@ Each Action is invokable, resolved from the container, and takes a readonly DTO.
 | `AdjustStock` | One-line quick adjustment that creates a posted adjustment document. |
 | `ScrapStock` | |
 | `ReverseMovementBatch` | |
-| `ImportOpeningStock` | Takes an iterable of rows (the starter handles file parsing). Fails all-or-nothing, with errors reported per row. |
+| `ImportOpeningStock` | Takes an iterable of rows (the starter handles file parsing). Fails all-or-nothing, with errors reported per row. Rows of batch products name a `lot`, rows of serial products list `units`; missing ones are created in the same transaction. A row may name a new lot by code alone when another row, before or after it, gives the lot's dates; rows whose dates differ are refused. |
 | **Documents** | |
 | `CreateAdjustment`, `PostAdjustment`, `CancelAdjustment` | |
 | `CreateTransfer`, `ShipTransfer`, `ReceiveTransfer`, `ResolveTransferDiscrepancy`, `CancelTransfer`, `ReverseTransfer` | A transfer's legs are reversed together by `ReverseTransfer` (or `CancelTransfer` while in transit), never one batch at a time. |
@@ -530,9 +538,9 @@ Core supplies the **data** for inventory reports; starters supply the screens, c
 | R1 | `StockOnHandReport` | Current on hand, reserved, available and value per variant × location; grouped up to warehouse, category or product. | `stock_levels` (+ average or FIFO layers for value) | M2 data, report M5 |
 | R2 | `StockAsOfReport` | On hand and value per variant × location at a past date. | ledger sums to `asOf` | M5 |
 | R3 | `StockCardReport` | Stock card (kardex) for one variant, optionally one location subtree: opening balance at `from`, every movement in the period with in, out, running balance, unit and total cost, reason, source and user, then the closing balance. | ledger, ordered `(occurred_at, id)` | M5 |
-| R4 | `MovementSummaryReport` | Per period and group: opening, received, issued, transferred in, transferred out, adjusted +/−, counted +/−, scrapped, closing; quantity and value. Opening + net = closing is asserted in tests. | ledger | M5 |
+| R4 | `MovementSummaryReport` | Per period and group: opening, received, issued, transferred in, transferred out, adjusted +/−, counted +/−, scrapped, closing; quantity and value. Internal `count` movements (misplaced serials) go under transferred in/out, not counted +/−. Opening + net = closing is asserted in tests. | ledger | M5 |
 | R5 | `ValuationReport` | Inventory value at `asOf` (default now) by variant, location, warehouse or category; reconciles with R1 when `asOf` is now. | ledger `total_cost` sums | M5 |
-| R6 | `ShrinkageReport` | Losses and gains from adjustments, counts and scrap, by reason, location and period; quantity and value. | ledger (types `adjustment`, `count`, `scrap`) | M5 |
+| R6 | `ShrinkageReport` | Losses and gains from adjustments, counts and scrap, by reason, location and period; quantity and value. | ledger (types `adjustment`, `count`, `scrap`; not internal `count` movements, which lose nothing) | M5 |
 | R7 | `CountVarianceReport` | For a stock count: system vs counted quantity, difference and its value, per line, with totals and accuracy % (lines with zero difference / lines counted). | `stock_count_lines` (stored at posting) | M3 |
 | R8 | `InTransitReport` | Open transfers: shipped, received, outstanding, value and age since `shipped_at`; plus discrepancies awaiting resolution. | `stock_transfers` + ledger | M3 |
 | R9 | `ReorderReport` | Variants at or below their reorder point: available, min, max, suggested quantity. | `reorder_rules` + `stock_levels` | M5 |
@@ -546,7 +554,7 @@ R1 and R5 must agree to the cent for the same scope at the same instant, and R4'
 These land before M3 builds on them. v0.1 is not tagged, so the M2 migration is amended in place rather than adding a migration.
 1. **`stock_movements` indexes**: replace the single-column `(from_location_id)` and `(to_location_id)` with `(from_location_id, occurred_at)` and `(to_location_id, occurred_at)` (as-of and period queries per location), and add `(type, occurred_at)` (R6, R4 by type). `(variant_id, occurred_at)` stays, for R3.
 2. **Movement source = document line.** A movement's `source` is the line that caused it (`stock_adjustment_lines`, `stock_transfer_lines`, `stock_count_lines`); the batch's `source` stays the document header. `PlannedMovement` gains an optional per-line source. This gives per-line drill-down from any report row to its document.
-3. **`stock_count_lines`** stores, at posting: `system_quantity` (on hand as of `counted_at`), `difference_quantity`, `difference_cost`, plus `reason` (default from the count). R7 reads these, so the variance never changes after posting.
+3. **`stock_count_lines`** stores `system_quantity` when the line is counted and, at posting, `difference_quantity`, `difference_cost`, plus `reason` (default from the count). R7 reads these, so the variance never changes after posting.
 4. **`stock_transfer_lines`**: no change; value in transit comes from the ship movements.
 
 #### Performance
