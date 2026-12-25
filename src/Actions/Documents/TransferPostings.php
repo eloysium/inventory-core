@@ -124,10 +124,23 @@ final class TransferPostings
 
     private static function shippedViaTransit(StockTransfer $transfer): bool
     {
-        $destination = Inventory::model('stock_movement', StockMovement::class)::query()
-            ->where('batch_id', $transfer->ship_batch_id)->value('to_location_id');
+        return (int) self::shipMovements($transfer)->first()?->to_location_id === Location::system(LocationUsage::Transit)->id;
+    }
 
-        return (int) $destination === Location::system(LocationUsage::Transit)->id;
+    /**
+     * The movements of the ship leg. They were committed together and never
+     * change, so a plain read finds all of them, or none when a caller's
+     * snapshot is older. Only then lock: when the batch is the newest, that
+     * blocks every other posting on MySQL.
+     *
+     * @return Collection<int, StockMovement>
+     */
+    private static function shipMovements(StockTransfer $transfer): Collection
+    {
+        $query = Inventory::model('stock_movement', StockMovement::class)::query()->where('batch_id', $transfer->ship_batch_id);
+        $movements = $query->get();
+
+        return $movements->isEmpty() ? $query->sharedLock()->get() : $movements;
     }
 
     public static function outstanding(StockTransferLine $line): Quantity
@@ -157,10 +170,8 @@ final class TransferPostings
         }
 
         $costs = [];
-        $movements = Inventory::model('stock_movement', StockMovement::class)::query()
-            ->where('batch_id', $transfer->ship_batch_id)->get(['source_id', 'total_cost']);
 
-        foreach ($movements as $movement) {
+        foreach (self::shipMovements($transfer) as $movement) {
             $costs[(int) $movement->source_id] = BigDecimal::of($movement->total_cost);
         }
 

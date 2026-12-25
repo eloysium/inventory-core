@@ -19,6 +19,8 @@ use Illuminate\Support\Facades\DB;
  */
 final class ResolveTransferDiscrepancy
 {
+    private const ATTEMPTS = 3;
+
     public function __construct(private readonly StockLedger $ledger) {}
 
     public function __invoke(StockTransfer $transfer, TransferResolution $resolution, PostingOptions $options = new PostingOptions): StockTransfer
@@ -52,6 +54,6 @@ final class ResolveTransferDiscrepancy
             $locked->save();
 
             return $transfer->setRawAttributes($locked->getAttributes(), true);
-        });
+        }, self::ATTEMPTS);
     }
 }

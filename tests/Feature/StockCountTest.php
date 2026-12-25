@@ -1,5 +1,6 @@
 <?php
 
+use Illuminate\Database\Eloquent\Model;
 use Eloysium\Inventory\Actions\Documents\CancelStockCount;
 use Eloysium\Inventory\Actions\Documents\CompleteStockCount;
 use Eloysium\Inventory\Actions\Documents\CreateStockCount;
@@ -218,4 +219,17 @@ it('replays a retried posting of a count with no differences', function () {
 
     expect($again->status)->toBe(StockCountStatus::Posted)->and($again->batch_id)->toBeNull();
     expect(fn () => app(PostStockCount::class)(StockCount::query()->find($count->id)))->toThrow(DocumentStateInvalid::class);
+});
+
+it('completes a count loaded without its other columns', function () {
+    $count = app(StartStockCount::class)(app(CreateStockCount::class)(new StockCountData(Stock::location('WH9'), freezeLocation: true)));
+    Model::preventAccessingMissingAttributes();
+
+    try {
+        app(CompleteStockCount::class)(StockCount::query()->select('id')->findOrFail($count->id));
+    } finally {
+        Model::preventAccessingMissingAttributes(false);
+    }
+
+    expect($count->refresh()->status)->toBe(StockCountStatus::Review);
 });

@@ -73,8 +73,8 @@ return new class extends Migration
             $table->json('custom_fields')->nullable();
             $table->timestamps();
 
-            // The freeze guard's locking read must not scan (and lock) every count.
-            $table->index(['status', 'freeze_location']);
+            // The freeze guard's locking read must not scan (and lock) every count. Named: an index hint uses it.
+            $table->index(['status', 'freeze_location'], Inventory::index('stock_counts', 'status_freeze_location_index'));
         });
 
         Schema::create(Inventory::table('stock_count_lines'), function (Blueprint $table) {
@@ -110,7 +110,7 @@ return new class extends Migration
             $table->timestamps();
 
             // Named: the generated name is too long for MySQL.
-            $table->unique(['count_id', 'variant_id', 'location_id', 'lot_key', 'unit_key'], Inventory::table('stock_count_lines').'_item_unique');
+            $table->unique(['count_id', 'variant_id', 'location_id', 'lot_key', 'unit_key'], Inventory::index('stock_count_lines', 'item_unique'));
         });
     }
 

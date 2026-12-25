@@ -21,6 +21,8 @@ use Illuminate\Support\Facades\DB;
  */
 final class ReceiveTransfer
 {
+    private const ATTEMPTS = 3;
+
     public function __construct(private readonly StockLedger $ledger) {}
 
     /** @param  array<int, string|int>|null  $received  Quantity received per transfer line id. */
@@ -59,7 +61,7 @@ final class ReceiveTransfer
             event(new TransferReceived($locked));
 
             return $transfer->setRawAttributes($locked->getAttributes(), true);
-        });
+        }, self::ATTEMPTS);
     }
 
     /**

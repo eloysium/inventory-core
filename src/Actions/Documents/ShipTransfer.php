@@ -47,7 +47,7 @@ final class ShipTransfer
             if (! $twoStep) {
                 $locked->received_at = $locked->shipped_at;
 
-                foreach ($locked->lines as $line) {
+                foreach (TransferPostings::lines($locked) as $line) {
                     $line->update(['quantity_received' => $line->quantity]);
                 }
             }
