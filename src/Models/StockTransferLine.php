@@ -10,11 +10,13 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property int $transfer_id
  * @property int $variant_id
  * @property int|null $lot_id
+ * @property int|null $stock_unit_id
  * @property string $quantity
  * @property string $quantity_received
  * @property string $quantity_resolved
  * @property-read Variant $variant
  * @property-read Lot|null $lot
+ * @property-read StockUnit|null $stockUnit
  * @property-read StockTransfer $transfer
  */
 class StockTransferLine extends InventoryModel
@@ -44,5 +46,11 @@ class StockTransferLine extends InventoryModel
     public function lot(): BelongsTo
     {
         return $this->belongsTo(Inventory::model('lot', Lot::class), 'lot_id');
+    }
+
+    /** @return BelongsTo<StockUnit, $this> */
+    public function stockUnit(): BelongsTo
+    {
+        return $this->belongsTo(Inventory::model('stock_unit', StockUnit::class), 'stock_unit_id');
     }
 }

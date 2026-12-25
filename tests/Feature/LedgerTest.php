@@ -90,7 +90,7 @@ it('rejects products that cannot move', function (array $product) {
     'consumable' => [['type' => ProductType::Consumable]],
     'inactive' => [['isActive' => false]],
     'batch without a lot' => [['trackingType' => TrackingType::Batch]],
-    'serial (serials arrive in M4)' => [['trackingType' => TrackingType::Serial]],
+    'serial without a unit' => [['trackingType' => TrackingType::Serial]],
 ])->throws(InvalidMovement::class);
 
 it('rejects archived products', function () {

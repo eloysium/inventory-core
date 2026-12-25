@@ -9,13 +9,13 @@ use Eloysium\Inventory\Contracts\CurrentUserResolver;
 use Eloysium\Inventory\Contracts\MovementGuard;
 use Eloysium\Inventory\Enums\LocationUsage;
 use Eloysium\Inventory\Enums\MovementType;
-use Eloysium\Inventory\Enums\TrackingType;
 use Eloysium\Inventory\Events\StockMoved;
 use Eloysium\Inventory\Exceptions\IdempotencyKeyConflict;
 use Eloysium\Inventory\Exceptions\InvalidConfiguration;
 use Eloysium\Inventory\Exceptions\InsufficientAvailableStock;
 use Eloysium\Inventory\Exceptions\InsufficientStock;
 use Eloysium\Inventory\Exceptions\InvalidMovement;
+use Eloysium\Inventory\Exceptions\InvalidStockUnit;
 use Eloysium\Inventory\Exceptions\LotExpired;
 use Eloysium\Inventory\Inventory;
 use Eloysium\Inventory\Models\Location;
@@ -27,12 +27,14 @@ use Eloysium\Inventory\Models\StockMovementBatch;
 use Eloysium\Inventory\Models\Variant;
 use Eloysium\Inventory\Support\Lots;
 use Eloysium\Inventory\Support\Rounding;
+use Eloysium\Inventory\Support\StockUnits;
 use Illuminate\Contracts\Container\Container;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 
 /**
- * The only writer of stock_movements and stock_levels (spec §5).
+ * The only writer of stock_movements and stock_levels, and of where serial
+ * units are (spec §5).
  */
 final class StockLedger
 {
@@ -110,10 +112,13 @@ final class StockLedger
 
         $context = $this->lock($batch);
         $this->assertNotExpired($batch, $occurredAt);
+        $units = UnitTracker::lock($batch);
 
         foreach ($batch->lines as $line) {
-            $totals[] = $this->costing->cost($line, $context);
+            $line = $units->prepare($line);
+            $totals[] = $total = $this->costing->cost($line, $context);
             $context->apply($line);
+            $units->move($line, $total);
         }
 
         $this->assertBalances($context);
@@ -132,6 +137,7 @@ final class StockLedger
                 'from_location_id' => $line->from->id,
                 'to_location_id' => $line->to->id,
                 'lot_id' => $line->lot?->id,
+                'stock_unit_id' => $line->unit?->id,
                 'quantity' => (string) $line->quantity,
                 'total_cost' => (string) $total,
                 'unit_cost' => (string) $total->dividedBy($line->quantity->toBigDecimal(), 6, Rounding::halfUp()),
@@ -154,6 +160,8 @@ final class StockLedger
             $variant->save();
         }
 
+        $units->save();
+
         $result = new PostedBatch($posted, $movements);
 
         // StockMoved implements ShouldDispatchAfterCommit: listeners run only if the posting commits.
@@ -171,13 +179,15 @@ final class StockLedger
             throw InvalidMovement::nonStockable($variant->sku);
         }
 
-        // Serial units arrive with M4 step 3; until then such products cannot move.
-        if ($product->tracking_type === TrackingType::Serial) {
-            throw InvalidMovement::serialRequired($variant->sku);
-        }
-
         // Batch products need a lot of this variant; all others take none.
         Lots::for($variant, $line->lot);
+
+        // Serial products move one unit of this variant per line; all others take none.
+        $unit = StockUnits::for($variant, $line->unit);
+
+        if ($unit !== null && ! $line->quantity->isEqualTo(1)) {
+            throw InvalidStockUnit::oneUnitPerLine($unit->serial_number, (string) $line->quantity);
+        }
 
         $line->quantity->assertPositive()->assertPrecision($product->baseUnit->precision);
 

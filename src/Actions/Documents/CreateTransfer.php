@@ -8,11 +8,13 @@ use Eloysium\Inventory\Data\TransferData;
 use Eloysium\Inventory\Enums\TransferStatus;
 use Eloysium\Inventory\Exceptions\DocumentStateInvalid;
 use Eloysium\Inventory\Exceptions\InvalidMovement;
+use Eloysium\Inventory\Exceptions\InvalidStockUnit;
 use Eloysium\Inventory\Inventory;
 use Eloysium\Inventory\Models\StockTransfer;
 use Eloysium\Inventory\Support\Lots;
 use Eloysium\Inventory\Support\Quantity;
 use Eloysium\Inventory\Support\Resolve;
+use Eloysium\Inventory\Support\StockUnits;
 use Eloysium\Inventory\Support\VariantLocks;
 use Illuminate\Support\Facades\DB;
 
@@ -53,9 +55,16 @@ final class CreateTransfer
                 $variant = Resolve::variant($line->variant);
                 $quantity = Quantity::of($line->quantity)->assertPositive()->assertPrecision($variant->product->baseUnit->precision);
 
+                $unit = StockUnits::for($variant, $line->unit);
+
+                if ($unit !== null && ! $quantity->isEqualTo(1)) {
+                    throw InvalidStockUnit::oneUnitPerLine($unit->serial_number, (string) $quantity);
+                }
+
                 $transfer->lines()->create([
                     'variant_id' => $variant->id,
                     'lot_id' => Lots::for($variant, $line->lot)?->id,
+                    'stock_unit_id' => $unit?->id,
                     'quantity' => (string) $quantity,
                 ]);
             }

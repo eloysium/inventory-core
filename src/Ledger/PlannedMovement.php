@@ -5,6 +5,7 @@ namespace Eloysium\Inventory\Ledger;
 use Brick\Math\BigDecimal;
 use Eloysium\Inventory\Models\Location;
 use Eloysium\Inventory\Models\Lot;
+use Eloysium\Inventory\Models\StockUnit;
 use Eloysium\Inventory\Models\Variant;
 use Eloysium\Inventory\Support\Quantity;
 use Illuminate\Database\Eloquent\Model;
@@ -20,6 +21,7 @@ final readonly class PlannedMovement
      * @param  Model|null  $source  The document line behind this movement; defaults to the batch source.
      * @param  string|null  $reason  Reason code for this line; defaults to the batch reason.
      * @param  Lot|null  $lot  Required for batch-tracked variants, null for all others.
+     * @param  StockUnit|null  $unit  Required for serial-tracked variants (quantity 1), null for all others.
      */
     public function __construct(
         public Variant $variant,
@@ -32,12 +34,22 @@ final readonly class PlannedMovement
         public ?Model $source = null,
         public ?string $reason = null,
         public ?Lot $lot = null,
+        public ?StockUnit $unit = null,
     ) {}
 
     /** stock_levels.lot_key of the balances this line touches. */
     public function lotKey(): int
     {
         return $this->lot === null ? 0 : $this->lot->id;
+    }
+
+    /** This line with a fixed total cost. */
+    public function withTotalCost(BigDecimal $cost): self
+    {
+        return new self(
+            $this->variant, $this->from, $this->to, $this->quantity, $this->unitCost, $cost,
+            $this->reversesId, $this->source, $this->reason, $this->lot, $this->unit,
+        );
     }
 
     public function isIncoming(): bool
@@ -67,6 +79,7 @@ final readonly class PlannedMovement
             'reverses' => $this->reversesId,
             'source' => $this->source ? [$this->source->getMorphClass(), $this->source->getKey()] : null,
             'reason' => $this->reason,
-        ] + ($this->lot === null ? [] : ['lot' => $this->lot->id]);
+        ] + ($this->lot === null ? [] : ['lot' => $this->lot->id])
+            + ($this->unit === null ? [] : ['unit' => $this->unit->id]);
     }
 }

@@ -37,6 +37,7 @@ use Illuminate\Support\Carbon;
  * @property Carbon|null $created_at
  * @property-read Variant $variant
  * @property-read Lot|null $lot
+ * @property-read StockUnit|null $stockUnit
  * @property-read Location $fromLocation
  * @property-read Location $toLocation
  * @property-read StockMovementBatch $batch
@@ -104,5 +105,11 @@ class StockMovement extends InventoryModel
     public function lot(): BelongsTo
     {
         return $this->belongsTo(Inventory::model('lot', Lot::class), 'lot_id');
+    }
+
+    /** @return BelongsTo<StockUnit, $this> */
+    public function stockUnit(): BelongsTo
+    {
+        return $this->belongsTo(Inventory::model('stock_unit', StockUnit::class), 'stock_unit_id');
     }
 }

@@ -15,10 +15,11 @@ use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 
 /**
- * Creates a lot of a batch-tracked variant. It locks the variant: a caller
- * that also posts stock in the same transaction should first call
- * StockCountFreezeGuard::lockFreezes() for the locations (spec §5.1), or let
- * ReceiveStock create the lot.
+ * Creates a lot of a batch-tracked variant, or of a serial-tracked one to
+ * note which lot its units came from (their movements carry no lot). It locks
+ * the variant: a caller that also posts stock in the same transaction should
+ * first call StockCountFreezeGuard::lockFreezes() for the locations (spec
+ * §5.1), or let ReceiveStock create the lot.
  */
 final class CreateLot
 {
@@ -28,7 +29,7 @@ final class CreateLot
             throw InvalidProduct::featureDisabled('batch', 'lots');
         }
 
-        if ($variant->product->tracking_type !== TrackingType::Batch) {
+        if (! self::takesLots($variant->product->tracking_type)) {
             throw InvalidLot::notBatchTracked($variant->sku);
         }
 
@@ -54,7 +55,7 @@ final class CreateLot
                 // The insert takes a shared lock on the variant; a posting in the same transaction needs it exclusive.
                 VariantLocks::acquire([$variant->id]);
 
-                if (Lots::currentTracking($variant) !== TrackingType::Batch) {
+                if (! self::takesLots(Lots::currentTracking($variant))) {
                     throw InvalidLot::notBatchTracked($variant->sku);
                 }
 
@@ -65,5 +66,10 @@ final class CreateLot
         }
 
         return $lot;
+    }
+
+    private static function takesLots(TrackingType $type): bool
+    {
+        return $type !== TrackingType::Quantity;
     }
 }

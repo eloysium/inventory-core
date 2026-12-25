@@ -18,6 +18,9 @@ use Illuminate\Support\Facades\DB;
  */
 final class ReverseMovementBatch
 {
+    /** Checking serial units takes index gap locks on MySQL, which can deadlock with a neighbouring reversal. */
+    private const ATTEMPTS = 3;
+
     public function __construct(private readonly BatchReverser $reverser) {}
 
     public function __invoke(StockMovementBatch $batch, ?string $reason = null): PostedBatch
@@ -48,6 +51,6 @@ final class ReverseMovementBatch
             }
 
             return $posted;
-        });
+        }, self::ATTEMPTS);
     }
 }

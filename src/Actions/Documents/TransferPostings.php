@@ -49,6 +49,7 @@ final class TransferPostings
                 quantity: Quantity::of($line->quantity),
                 source: $line,
                 lot: $line->lot,
+                unit: $line->stockUnit,
             );
         }
 
@@ -77,6 +78,7 @@ final class TransferPostings
                 presetTotalCost: self::share($shipCosts[$line->id], $line, $quantity),
                 source: $line,
                 lot: $line->lot,
+                unit: $line->stockUnit,
             );
         }
 
@@ -110,6 +112,7 @@ final class TransferPostings
                 presetTotalCost: $shipCosts[$line->id]->minus($receivedCost),
                 source: $line,
                 lot: $line->lot,
+                unit: $line->stockUnit,
             );
         }
 
@@ -135,7 +138,7 @@ final class TransferPostings
     public static function lines(StockTransfer $transfer): Collection
     {
         // Locking read: the transfer row is locked, but a plain read could use an older snapshot.
-        return $transfer->lines()->with(['variant.product.baseUnit', 'lot'])->orderBy('id')->sharedLock()->get();
+        return $transfer->lines()->with(['variant.product.baseUnit', 'lot', 'stockUnit'])->orderBy('id')->sharedLock()->get();
     }
 
     /** @return array<int, BigDecimal> Ship leg total cost per transfer line id. */

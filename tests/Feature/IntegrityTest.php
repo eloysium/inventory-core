@@ -1,13 +1,20 @@
 <?php
 
+use Brick\Math\BigDecimal;
+use Eloysium\Inventory\Actions\Catalog\RegisterStockUnits;
 use Eloysium\Inventory\Actions\Stock\AdjustStock;
 use Eloysium\Inventory\Actions\Stock\ReverseMovementBatch;
 use Eloysium\Inventory\Enums\LocationType;
+use Eloysium\Inventory\Enums\StockUnitStatus;
 use Eloysium\Inventory\Enums\TrackingType;
 use Eloysium\Inventory\Exceptions\InventoryException;
 use Eloysium\Inventory\Ledger\LevelRebuilder;
+use Eloysium\Inventory\Ledger\UnitRebuilder;
 use Eloysium\Inventory\Models\StockLevel;
+use Eloysium\Inventory\Models\StockMovement;
 use Eloysium\Inventory\Models\StockMovementBatch;
+use Eloysium\Inventory\Models\StockUnit;
+use Eloysium\Inventory\Support\Quantity;
 use Eloysium\Inventory\Tests\Fixtures\Stock;
 use Illuminate\Support\Facades\DB;
 
@@ -77,3 +84,89 @@ it('keeps levels equal to the ledger under random operations', function (string 
         ->and(StockMovementBatch::query()->count())->toBeGreaterThan(50)
         ->and(StockLevel::query()->whereNotNull('lot_id')->count())->toBeGreaterThan(8);
 })->with(['global', 'location']);
+
+it('keeps serial units, levels and value in step under random operations', function (string $method, string $scope) {
+    config(['inventory.costing.method' => $method, 'inventory.costing.scope' => $scope]);
+    mt_srand(20261225);
+    $v = Stock::serialVariant(['name' => 'Phone']);
+    $wh = Stock::location('WH');
+    $bins = [Stock::location('1', $wh, LocationType::Bin), Stock::location('2', $wh, LocationType::Bin), Stock::location('3', $wh, LocationType::Bin)];
+    $rejected = 0;
+    $reversed = 0;
+
+    for ($step = 0; $step < 250; $step++) {
+        $serials = array_map(fn (int $i) => "S{$i}", array_unique([mt_rand(1, 8), mt_rand(1, 8)]));
+        $b = mt_rand(0, 2);
+
+        try {
+            match (mt_rand(0, 6)) {
+                0, 1 => Stock::receiveUnits($v, $bins[$b], $serials, mt_rand(0, 3) ? (string) mt_rand(1, 20) : null),
+                2 => Stock::issueUnits($v, $bins[$b], $serials),
+                3 => Stock::transferUnits($v, $bins[$b], $bins[($b + 1) % 3], $serials),
+                4 => app(AdjustStock::class)($v, $bins[$b], mt_rand(0, 1) ? 1 : -1, unit: $serials[0]),
+                5, 6 => ($batch = StockMovementBatch::query()->where('type', '!=', 'reversal')->whereDoesntHave('reversal')->orderByDesc('id')->skip(mt_rand(0, 4))->first())
+                    ? tap(app(ReverseMovementBatch::class)($batch), function () use (&$reversed) { $reversed++; }) : null,
+            };
+        } catch (InventoryException) {
+            $rejected++;
+        }
+
+        $internal = array_map(fn ($bin) => $bin->id, $bins);
+        $units = StockUnit::query()->whereIn('location_id', $internal)->get();
+        $value = BigDecimal::zero();
+
+        foreach (StockMovement::query()->get() as $m) {
+            $value = $value->plus(in_array($m->to_location_id, $internal, true) ? $m->total_cost : '0')
+                ->minus(in_array($m->from_location_id, $internal, true) ? $m->total_cost : '0');
+        }
+
+        expect(app(LevelRebuilder::class)->drift())->toBe([], "level drift after step {$step}")
+            ->and(app(UnitRebuilder::class)->drift())->toBe([], "unit drift after step {$step}")
+            ->and(Stock::onHand($v))->toBe((string) Quantity::of($units->count()))
+            ->and($units->every(fn (StockUnit $u) => $u->status === StockUnitStatus::InStock))->toBeTrue()
+            // Spec §6.1: the units' own costs add up to the ledger value.
+            ->and((string) $units->reduce(fn (BigDecimal $sum, StockUnit $u) => $sum->plus($u->unit_cost), BigDecimal::zero())->toScale(6))
+            ->toBe((string) $value->toScale(6), "value after step {$step}");
+    }
+
+    expect($rejected)->toBeGreaterThan(20)->toBeLessThan(230)->and($reversed)->toBeGreaterThan(10);
+})->with([['weighted_average', 'global'], ['weighted_average', 'location'], ['standard', 'global']]);
+
+it('finds and repairs drifted serial units', function () {
+    $v = Stock::serialVariant();
+    $wh = Stock::location('WH1');
+    Stock::receiveUnits($v, $wh, ['A', 'B', 'C'], '10');
+    Stock::issueUnits($v, $wh, ['B']);
+    app(ReverseMovementBatch::class)(Stock::receiveUnits($v, $wh, ['D'], '10')->batch);
+    app(RegisterStockUnits::class)($v, ['NEW']);
+    $before = StockUnit::query()->orderBy('id')->get(['serial_number', 'location_id', 'status', 'unit_cost'])->toArray();
+    $this->artisan('inventory:check-integrity')->assertSuccessful();
+
+    DB::table('inv_stock_units')->update(['location_id' => null, 'status' => 'scrapped', 'unit_cost' => '99']);
+    $this->artisan('inventory:check-integrity')->assertFailed();
+    expect(app(UnitRebuilder::class)->drift())->toHaveCount(5)
+        ->and(app(LevelRebuilder::class)->drift())->toBe([]);
+
+    $this->artisan('inventory:rebuild-levels')->assertSuccessful();
+    $this->artisan('inventory:check-integrity')->assertSuccessful();
+    expect(StockUnit::query()->orderBy('id')->get(['serial_number', 'location_id', 'status', 'unit_cost'])->toArray())->toBe($before);
+});
+
+it('does not report a unit that moves while it is being checked', function () {
+    $v = Stock::serialVariant();
+    $wh = Stock::location('WH1');
+    Stock::receiveUnits($v, $wh, ['A', 'B'], '10');
+    DB::table('inv_stock_units')->where('serial_number', 'B')->update(['status' => 'scrapped']);
+    $issued = false;
+
+    // Issue A right after the check has read the units, before it reads their movements.
+    DB::listen(function ($query) use (&$issued, $v, $wh) {
+        if (! $issued && str_starts_with($query->sql, 'select') && str_contains($query->sql, 'inv_stock_units')) {
+            $issued = true;
+            Stock::issueUnits($v, $wh, ['A']);
+        }
+    });
+
+    expect(array_column(app(UnitRebuilder::class)->drift(), 'serial_number'))->toBe(['B'])
+        ->and($issued)->toBeTrue();
+});

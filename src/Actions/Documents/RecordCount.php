@@ -7,6 +7,7 @@ use Eloysium\Inventory\Actions\Stock\StockMover;
 use Eloysium\Inventory\Contracts\CurrentUserResolver;
 use Eloysium\Inventory\Data\CountEntryData;
 use Eloysium\Inventory\Enums\StockCountStatus;
+use Eloysium\Inventory\Enums\TrackingType;
 use Eloysium\Inventory\Exceptions\InvalidLocation;
 use Eloysium\Inventory\Exceptions\InvalidMovement;
 use Eloysium\Inventory\Exceptions\InvalidQuantity;
@@ -32,6 +33,12 @@ final class RecordCount
         return DB::transaction(function () use ($count, $entry): StockCountLine {
             $locked = StockCounts::lock($count, StockCountStatus::Counting);
             $variant = Resolve::variant($entry->variant);
+
+            // Counted per unit, which arrives with M4 step 4: a quantity could never be posted.
+            if ($variant->product->tracking_type === TrackingType::Serial) {
+                throw InvalidMovement::serialRequired($variant->sku);
+            }
+
             $location = $entry->location === null ? $locked->location : StockMover::internal($entry->location);
 
             if ($location->id !== $locked->location_id && ! $location->isDescendantOf($locked->location)) {
