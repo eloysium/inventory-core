@@ -13,6 +13,9 @@ use Illuminate\Support\Facades\DB;
  */
 final class StartStockCount
 {
+    /** On MySQL a status change can deadlock with a posting that checks for frozen counts. */
+    private const ATTEMPTS = 3;
+
     public function __invoke(StockCount $count): StockCount
     {
         StockCounts::assertEnabled();
@@ -29,6 +32,6 @@ final class StartStockCount
             $locked->save();
 
             return $count->setRawAttributes($locked->getAttributes(), true);
-        });
+        }, self::ATTEMPTS);
     }
 }

@@ -4,6 +4,7 @@ use Eloysium\Inventory\Actions\Catalog\ChangeTrackingType;
 use Eloysium\Inventory\Actions\Catalog\RegisterStockUnits;
 use Eloysium\Inventory\Actions\Catalog\UpdateLot;
 use Eloysium\Inventory\Actions\Catalog\UpdateStockUnit;
+use Eloysium\Inventory\Actions\Documents\CancelStockCount;
 use Eloysium\Inventory\Actions\Documents\CompleteStockCount;
 use Eloysium\Inventory\Actions\Documents\CreateAdjustment;
 use Eloysium\Inventory\Actions\Documents\CreateStockCount;
@@ -31,23 +32,28 @@ use Eloysium\Inventory\Database\Seeders\SystemLocationsSeeder;
 use Eloysium\Inventory\Database\Seeders\UnitsSeeder;
 use Eloysium\Inventory\Enums\LocationUsage;
 use Eloysium\Inventory\Enums\MovementType;
+use Eloysium\Inventory\Enums\StockCountStatus;
 use Eloysium\Inventory\Enums\TrackingType;
 use Eloysium\Inventory\Enums\TransferResolution;
+use Eloysium\Inventory\Enums\TransferStatus;
 use Eloysium\Inventory\Exceptions\InsufficientStock;
 use Eloysium\Inventory\Exceptions\InvalidMovement;
 use Eloysium\Inventory\Exceptions\SerialNotAtLocation;
+use Eloysium\Inventory\Inventory;
 use Eloysium\Inventory\Ledger\MovementBatch;
 use Eloysium\Inventory\Ledger\PlannedMovement;
 use Eloysium\Inventory\Ledger\StockLedger;
 use Eloysium\Inventory\Models\Location;
 use Eloysium\Inventory\Models\Lot;
 use Eloysium\Inventory\Models\Product;
+use Eloysium\Inventory\Models\StockAdjustment;
 use Eloysium\Inventory\Models\StockAdjustmentLine;
 use Eloysium\Inventory\Models\StockCount;
 use Eloysium\Inventory\Models\StockCountLine;
 use Eloysium\Inventory\Models\StockLevel;
 use Eloysium\Inventory\Models\StockMovement;
 use Eloysium\Inventory\Models\StockMovementBatch;
+use Eloysium\Inventory\Models\StockTransfer;
 use Eloysium\Inventory\Models\StockTransferLine;
 use Eloysium\Inventory\Models\StockUnit;
 use Eloysium\Inventory\Models\Variant;
@@ -376,6 +382,20 @@ function interleave(Closure $first, string $pauseOn, string $event, Closure $sec
     } finally {
         @unlink($started);
     }
+}
+
+/** Waits until a transaction in this (MySQL) database is waiting for a lock. */
+function waitForLockWait(): void
+{
+    $deadline = microtime(true) + 10;
+
+    do {
+        usleep(5_000);
+        $waiting = DB::selectOne('select count(*) as n from performance_schema.data_lock_waits w
+            join performance_schema.data_locks l on l.engine_lock_id = w.requesting_engine_lock_id where l.object_schema = database()')->n;
+    } while ((int) $waiting === 0 && microtime(true) < $deadline);
+
+    expect((int) $waiting)->toBeGreaterThan(0, 'The other process never waited for a lock.');
 }
 
 /** @param  list<Variant>  $variants  Received in one batch, which locks them in id order. */
@@ -901,3 +921,188 @@ it('replays a quick adjustment committed after the snapshot of the caller\'s tra
 
     expect((string) $again)->toBe($first)->and(Stock::onHand($pen, $wh))->toBe('5.000000');
 });
+
+it('ships, receives and settles a transfer in a transaction older than its last step', function (string $step) {
+    config(['inventory.transfers.two_step' => $step !== 'ship in one step']);
+    $pen = Stock::variant();
+    [$a, $b] = [Stock::location('WH1'), Stock::location('WH2')];
+    Stock::receive($pen, $a, 10, '1.5');
+    $create = fn () => app(CreateTransfer::class)(new TransferData($a, $b, [new TransferLineData($pen, 4)]));
+    $ship = fn (StockTransfer $transfer) => app(ShipTransfer::class)($transfer, new PostingOptions(idempotencyKey: 'ship'));
+    $receive = fn (StockTransfer $transfer, int $quantity) => app(ReceiveTransfer::class)($transfer, [$transfer->lines()->sharedLock()->sole()->id => $quantity]);
+
+    [$before, $now] = match ($step) {
+        'ship in one step' => [$create, $ship],
+        'ship again' => [fn () => $ship($create()), $ship],
+        'receive' => [fn () => $ship($create()), fn (StockTransfer $transfer) => $receive($transfer, 4)],
+        'resolve' => [fn () => $receive($ship($create()), 3), fn (StockTransfer $transfer) => app(ResolveTransferDiscrepancy::class)($transfer, TransferResolution::Return)],
+    };
+    $child = forkChild(fn () => $before()->id);
+
+    DB::beginTransaction();
+    StockMovement::query()->count(); // takes the snapshot
+    ($child['go'])();
+    $id = ($child['wait'])();
+    expect($id)->toBeNumeric(); // or the error of the other process
+    $now(StockTransfer::query()->whereKey($id)->sharedLock()->sole());
+    DB::commit();
+
+    $line = StockTransferLine::query()->sole();
+    [$status, $received, $resolved, $atA, $atB] = match ($step) {
+        'ship in one step', 'receive' => [TransferStatus::Received, '4.000000', '0.000000', '6.000000', '4.000000'],
+        'ship again' => [TransferStatus::InTransit, '0.000000', '0.000000', '6.000000', '0.000000'],
+        'resolve' => [TransferStatus::Received, '3.000000', '1.000000', '7.000000', '3.000000'],
+    };
+
+    expect($line->transfer->status)->toBe($status)
+        ->and($line->quantity_received)->toBe($received)->and($line->quantity_resolved)->toBe($resolved)
+        ->and(Stock::onHand($pen, $a))->toBe($atA)->and(Stock::onHand($pen, $b))->toBe($atB);
+})->with(['ship in one step', 'ship again', 'receive', 'resolve']);
+
+it('does not hold up other postings while a transfer is received', function () {
+    [$pen, $cup] = [Stock::variant(['name' => 'Pen']), Stock::variant(['name' => 'Cup'])];
+    [$a, $b] = [Stock::location('WH1'), Stock::location('WH2')];
+    Stock::receive($pen, $a, 10, '1');
+    $transfer = app(ShipTransfer::class)(app(CreateTransfer::class)(new TransferData($a, $b, [new TransferLineData($pen, 4)])));
+    $child = forkChild(function () use ($cup, $a) {
+        DB::statement(DB::getDriverName() === 'mysql' ? 'set session innodb_lock_wait_timeout = 2' : "set lock_timeout = '2s'");
+        Stock::receive($cup, $a, 1, '1');
+
+        return 'posted';
+    });
+
+    // Paused with the ship costs read, before the movements of this leg are inserted.
+    $posted = null;
+    StockMovementBatch::creating(function () use ($child, &$posted): void {
+        if ($posted === null) {
+            ($child['go'])();
+            $posted = ($child['wait'])();
+        }
+    });
+    DB::transaction(fn () => app(ReceiveTransfer::class)($transfer));
+
+    expect($posted)->toBe('posted')->and(Stock::onHand($pen, $b))->toBe('4.000000');
+});
+
+it('retries a count or transfer step that a deadlock rolled back', function (string $step) {
+    $pen = Stock::variant();
+    [$a, $b] = [Stock::location('WH1'), Stock::location('WH2')];
+    Stock::receive($pen, $a, 10, '1');
+    $count = app(CreateStockCount::class)(new StockCountData($a));
+    $shipped = fn () => app(ShipTransfer::class)(app(CreateTransfer::class)(new TransferData($a, $b, [new TransferLineData($pen, 4)])));
+
+    [$run, $model] = match ($step) {
+        'start' => [fn () => app(StartStockCount::class)($count), StockCount::class],
+        'complete' => [(function () use ($count) {
+            app(StartStockCount::class)($count);
+
+            return fn () => app(CompleteStockCount::class)($count);
+        })(), StockCount::class],
+        'cancel' => [fn () => app(CancelStockCount::class)($count), StockCount::class],
+        'receive' => [(function () use ($shipped) {
+            $transfer = $shipped();
+
+            return fn () => app(ReceiveTransfer::class)($transfer);
+        })(), StockTransfer::class],
+        'resolve' => [(function () use ($shipped) {
+            $transfer = $shipped();
+            app(ReceiveTransfer::class)($transfer, []);
+
+            return fn () => app(ResolveTransferDiscrepancy::class)($transfer, TransferResolution::Return);
+        })(), StockTransfer::class],
+        'adjust' => [fn () => app(AdjustStock::class)($pen, $a, -4), StockAdjustment::class],
+    };
+
+    $batches = StockMovementBatch::query()->count();
+    $failures = 0;
+    $model::updated(function () use (&$failures): void {
+        if ($failures++ === 0) {
+            throw new PDOException('SQLSTATE[40001]: Serialization failure: 1213 Deadlock found when trying to get lock');
+        }
+    });
+
+    $status = $run()->status;
+
+    expect($failures)->toBe(2)->and($status->value)->toBe(match ($step) {
+        'start' => 'counting', 'complete' => 'review', 'cancel' => 'cancelled', 'adjust' => 'posted', default => 'received',
+    });
+    [$posted, $atA, $atB] = match ($step) {
+        'receive' => [1, '6.000000', '4.000000'],
+        'adjust' => [1, '6.000000', '0.000000'],
+        'resolve' => [1, '10.000000', '0.000000'],
+        default => [0, '10.000000', '0.000000'],
+    };
+    expect(StockMovementBatch::query()->count() - $batches)->toBe($posted)
+        ->and(Stock::onHand($pen, $a))->toBe($atA)->and(Stock::onHand($pen, $b))->toBe($atB);
+})->with(['start', 'complete', 'cancel', 'receive', 'resolve', 'adjust']);
+
+it('ends a freezing count while a posting checks for frozen counts, without a deadlock', function (string $action) {
+    $pen = Stock::variant();
+    $wh = Stock::location('WH1');
+    Stock::receive($pen, $wh, 10, '1');
+    $count = app(StartStockCount::class)(app(CreateStockCount::class)(new StockCountData($wh, freezeLocation: true)));
+
+    $rollbacks = 0;
+    Event::listen(TransactionRolledBack::class, function () use (&$rollbacks): void {
+        $rollbacks++;
+    });
+
+    // The posting's freeze check holds the index entry while it waits for the row: stop it between the two.
+    $index = Inventory::index('stock_counts', 'status_freeze_location_index');
+    $child = forkChild(function () use ($count, $action, &$rollbacks): string {
+        app($action)($count);
+
+        return "rollbacks: {$rollbacks}";
+    });
+    DB::beginTransaction();
+    DB::select('select id from '.Inventory::table('stock_counts')." force index ({$index}) where status = 'counting' and freeze_location = 1 for share"); // covered: locks the index only
+    ($child['go'])();
+    waitForLockWait(); // the other side wants the index entry
+    StockCount::query()->whereKey($count->id)->sharedLock()->sole();
+    DB::commit();
+
+    expect(($child['wait'])())->toBe('rollbacks: 0')->and($rollbacks)->toBe(0)
+        ->and($count->refresh()->status)->not->toBe(StockCountStatus::Counting);
+})->with([CompleteStockCount::class, CancelStockCount::class])
+    ->skip(fn () => DB::connection()->getDriverName() !== 'mysql', 'Only MySQL locks index entries.');
+
+it('cancels a freezing count while a posting waits for it, and the posting retries', function () {
+    $pen = Stock::variant();
+    $wh = Stock::location('WH1');
+    $count = app(StartStockCount::class)(app(CreateStockCount::class)(new StockCountData($wh, freezeLocation: true)));
+
+    $rollbacks = 0;
+    Event::listen(TransactionRolledBack::class, function () use (&$rollbacks): void {
+        $rollbacks++;
+    });
+    $child = forkChild(function () use ($pen, $wh): string {
+        Stock::receive($pen, $wh, 5, '1');
+
+        return 'posted';
+    });
+    StockCount::updating(function () use ($child): void {
+        ($child['go'])();
+        waitForLockWait(); // the posting's freeze check wants the count we locked
+    });
+    app(CancelStockCount::class)($count);
+
+    expect(($child['wait'])())->toBe('posted')->and($rollbacks)->toBe(0)
+        ->and($count->refresh()->status)->toBe(StockCountStatus::Cancelled)
+        ->and(Stock::onHand($pen, $wh))->toBe('5.000000');
+})->skip(fn () => DB::connection()->getDriverName() !== 'mysql', 'Only MySQL locks index entries.');
+
+it('completes and posts a freezing count whatever the table prefixes', function (string $connection, string $table) {
+    config(['database.connections.'.DB::getDefaultConnection().'.prefix' => $connection, 'inventory.table_prefix' => $table]);
+    DB::purge();
+    $this->artisan('migrate:fresh')->assertSuccessful();
+    $this->seed([SystemLocationsSeeder::class, UnitsSeeder::class]);
+    $pen = Stock::variant();
+    $wh = Stock::location('WH1');
+    Stock::receive($pen, $wh, 10, '1');
+    $count = app(StartStockCount::class)(app(CreateStockCount::class)(new StockCountData($wh, freezeLocation: true)));
+    app(RecordCount::class)($count, new CountEntryData($pen, 8));
+    app(CompleteStockCount::class)($count);
+    DB::transaction(fn () => app(PostStockCount::class)($count)); // reads the lines through a named index too
+
+    expect(Stock::onHand($pen, $wh))->toBe('8.000000');
+})->with([['app_', 'inv_'], ['', 'inv-'], ['', 'INV_']]);
